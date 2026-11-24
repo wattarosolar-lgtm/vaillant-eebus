@@ -860,6 +860,21 @@ def test_the_cascade_sets_a_manual_change_back_to_its_own_value() -> None:
     assert (decision.target_c, decision.reason) == (22.5, RoomReason.MANUAL)
 
 
+async def test_a_zone_switched_off_gets_no_usable_heat(world: World) -> None:
+    # Review 1.5.0, M-9: the night switches zone 2 off; with the buffer warm from zone 1 its rooms counted as
+    # heated by the heat pump and, with open valves, as undersupplied.
+    await beat(world)
+    world.control._zones[MV_ZONE_2].supply = SupplyNow(HeatSupply.UNKNOWN)
+    await world.control._update_zones(world.clock.now, world.settings.current)
+    assert world.control._zones[MV_ZONE_2].supply.supply is HeatSupply.HEAT_PUMP
+    world.fake.change(MV_ZONE_2, "off")
+    await eventually(lambda: any(zone.id == MV_ZONE_2 and zone.mode == "off" for zone in world.control._device_zones()))
+
+    await world.control._update_zones(world.clock.now, world.settings.current)
+
+    assert world.control._zones[MV_ZONE_2].supply.supply is HeatSupply.NONE
+
+
 def test_a_running_heat_pump_without_water_temperatures_is_unclear() -> None:
     supply = heat_supply(now=T0, power=series([600]), buffer=[], room_c=21.0)
 

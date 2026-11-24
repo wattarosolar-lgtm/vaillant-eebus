@@ -244,6 +244,12 @@ class SettingsRequest(BaseModel):
 HHMM = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
 
 
+def _confirmed(mode: PlannerMode, confirm: bool) -> None:
+    """Steuern of the zone control needs the user's explicit confirmation (review 1.5.0, N-8)."""
+    if mode is PlannerMode.CONTROL and not confirm:
+        raise WriteRejected(400, "„Steuern“ muss ausdrücklich bestätigt werden.")
+
+
 def _range(limits: tuple[float, float], default: float | None = None) -> Any:
     return Field(default=default, allow_inf_nan=False, ge=limits[0], le=limits[1])
 
@@ -253,6 +259,8 @@ class ZoneConfigModel(BaseModel):
     kind: ZoneKind | None = None
     flow_entity: str | None = Field(default=None, pattern=SENSOR_ENTITY.pattern)
     flow_setpoint_entity: str | None = Field(default=None, pattern=SENSOR_ENTITY.pattern)
+    # The heating curve, read only for F2's advice (1.5.0; it was dropped here before, review M-5).
+    heating_curve_entity: str | None = Field(default=None, pattern=SENSOR_ENTITY.pattern)
     design_flow_c: float | None = _range(FLOW_C)
     design_return_c: float | None = _range(FLOW_C)
     band_down_k: float | None = _range(BAND_K)
@@ -272,7 +280,7 @@ class HemsSettingsRequest(BaseModel):
     zones: list[ZoneConfigModel] = Field(default=[], max_length=ZONES_MAX)
     step_k: float = _range(STEP_K, 0.5)
     min_interval_min: int = Field(default=30, ge=INTERVAL_MIN[0], le=INTERVAL_MIN[1])
-    night_start: str = Field(default="00:00", pattern=HHMM)
+    night_start: str = Field(default="05:30", pattern=HHMM)
     night_end: str = Field(default="10:00", pattern=HHMM)
     night_loss_k: float = _range(LOSS_K, 0.5)
     defrost_loss_k: float = _range(LOSS_K, 1.0)
@@ -289,6 +297,8 @@ class SurfaceModel(BaseModel):
     rated_basis: RatedBasis = RatedBasis.T75_65
     flow_lph: float | None = _range(FLOW_LPH)
     presetting: str = Field(default="", max_length=PRESETTING_MAX)
+    # The presetting at its maximum (1.5.0; it was dropped here before, review M-5).
+    presetting_max: bool = False
 
 
 class ScheduleModel(BaseModel):
@@ -363,11 +373,14 @@ def _check_steps(values: dict[str, float | None], step: float, unit: str) -> Non
 
 class HemsModeRequest(BaseModel):
     mode: PlannerMode
+    # "Steuern" sends to the heat pump: only with the user's explicit confirmation (as the rooms' stage).
+    confirm: bool = False
 
 
 class FunctionModeRequest(BaseModel):
     function: Function
     mode: PlannerMode
+    confirm: bool = False
 
 
 class OverrideRequest(WriteRequest):
@@ -859,13 +872,14 @@ def create_app(
             raise WriteRejected(422, "Das Nachtfenster braucht verschiedene Zeiten für Beginn und Ende.")
         if request.weather_source is WeatherSource.HOME_ASSISTANT and request.weather_entity is None:
             raise WriteRejected(422, "Für die Wetter-Entität von Home Assistant bitte eine Entität wählen.")
-        service.change_settings(hems_from_json(request.model_dump(mode="json")))
+        service.change_settings(hems_from_json(request.model_dump(mode="json"), stored=False))
         await service.plan_now()
         return service.status()
 
     @app.post("/api/hems/mode")
     async def set_hems_mode(request: HemsModeRequest) -> HemsStatus:
         service = energy_management()
+        _confirmed(request.mode, request.confirm)
         try:
             await service.set_mode(request.mode)
         except ModeNotAvailable:
@@ -876,6 +890,7 @@ def create_app(
     @app.post("/api/hems/function")
     async def set_function_mode(request: FunctionModeRequest) -> HemsStatus:
         service = energy_management()
+        _confirmed(request.mode, request.confirm)
         try:
             await service.set_function_mode(request.function, request.mode)
         except ModeNotAvailable:

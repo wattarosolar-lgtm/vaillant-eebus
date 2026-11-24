@@ -192,7 +192,9 @@ class HemsSettings:
         return replace(self, night_mode=mode)
 
 
-def hems_from_json(raw: Any) -> HemsSettings:
+def hems_from_json(raw: Any, *, stored: bool = True) -> HemsSettings:
+    """stored: from settings.json, where a file of an older version is taken over once; False for the settings
+    page's request, which carries no stages (a window 0:00-10:00 chosen there stays; review 1.5.0, N-4)."""
     if raw is None:
         return HemsSettings()
     if not isinstance(raw, dict):
@@ -207,7 +209,7 @@ def hems_from_json(raw: Any) -> HemsSettings:
     weather_source = raw.get("weather_source")
     night_start = _time(raw, "night_start", defaults.night_start)
     night_end = _time(raw, "night_end", defaults.night_end)
-    if "night_mode" not in raw and (night_start, night_end) == OLD_NIGHT:
+    if stored and "night_mode" not in raw and (night_start, night_end) == OLD_NIGHT:
         # The default window of 1.3/1.4 (0-10 Uhr): F3 works only 5:30-10:00 (user, 24.11.2026).
         night_start, night_end = defaults.night_start, defaults.night_end
     return HemsSettings(

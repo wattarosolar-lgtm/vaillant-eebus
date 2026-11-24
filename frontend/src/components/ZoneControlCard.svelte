@@ -65,10 +65,21 @@
     ) {
       return;
     }
+    if (
+      mode === 'control' &&
+      item.function === 'flow' &&
+      !window.confirm(
+        '„Vorlauf und Vorausschau“ auf Steuern: Die App verschiebt das Soll der Zone dann per Quick-Veto (höchstens ' +
+          '4 h, innerhalb des Bands der Zone). Bitte vorher das Zeitprogramm in myVAILLANT auf durchgehend Komfort ' +
+          'stellen und die Zone auf Auto. Fortfahren?',
+      )
+    ) {
+      return;
+    }
     switching = item.function;
     error = null;
     try {
-      changed(await setFunctionMode(item.function, mode));
+      changed(await setFunctionMode(item.function, mode, mode === 'control'));
     } catch (err) {
       error = err instanceof ApiError ? err.message : 'Die Stufe konnte nicht umgestellt werden.';
     } finally {

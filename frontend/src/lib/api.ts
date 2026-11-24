@@ -190,12 +190,13 @@ export async function saveHemsSettings(settings: Omit<HemsSettings, 'mode'>): Pr
   return response.json() as Promise<HemsStatus>;
 }
 
-export async function setHemsMode(mode: PlannerMode): Promise<HemsStatus> {
-  return post<HemsStatus>('api/hems/mode', { mode });
+/** "Steuern" needs confirm: the user agreed in a question before. */
+export async function setHemsMode(mode: PlannerMode, confirm = false): Promise<HemsStatus> {
+  return post<HemsStatus>('api/hems/mode', { mode, confirm });
 }
 
-export async function setFunctionMode(fn: HemsFunction, mode: PlannerMode): Promise<HemsStatus> {
-  return post<HemsStatus>('api/hems/function', { function: fn, mode });
+export async function setFunctionMode(fn: HemsFunction, mode: PlannerMode, confirm = false): Promise<HemsStatus> {
+  return post<HemsStatus>('api/hems/function', { function: fn, mode, confirm });
 }
 
 /** The automation that sets the zones back to auto when the app falls silent, as YAML. */

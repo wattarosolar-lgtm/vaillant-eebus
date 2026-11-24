@@ -8,7 +8,7 @@ import contextlib
 import json
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -666,10 +666,13 @@ async def test_the_settings_are_checked_and_saved_over_the_api(app: App) -> None
 
 
 async def test_the_flow_can_be_controlled_since_1_5_0(app: App) -> None:
-    control = await app.http.post("/api/hems/mode", json={"mode": "control"})
-    flow = await app.http.post("/api/hems/function", json={"function": "flow", "mode": "control"})
+    unconfirmed = await app.http.post("/api/hems/function", json={"function": "flow", "mode": "control"})
+    control = await app.http.post("/api/hems/mode", json={"mode": "control", "confirm": True})
+    flow = await app.http.post("/api/hems/function", json={"function": "flow", "mode": "control", "confirm": True})
     off = await app.http.post("/api/hems/mode", json={"mode": "off"})
 
+    # "Steuern" only with an explicit confirmation, as the rooms' stage (review 1.5.0, N-8).
+    assert unconfirmed.status_code == 400
     assert control.status_code == 200
     assert flow.status_code == 200
     functions = {item["function"]: item for item in flow.json()["functions"]}
@@ -678,6 +681,31 @@ async def test_the_flow_can_be_controlled_since_1_5_0(app: App) -> None:
     assert off.json()["mode"] == "off"
     assert off.json()["available_modes"] == ["off", "preview", "control"]
     assert "Energiemanagement ausgeschaltet." in await messages(app.log)
+
+
+async def test_the_heating_curve_and_the_presetting_at_its_maximum_are_saved(app: App) -> None:
+    # Review 1.5.0, M-5: both were dropped by the API's request models.
+    curve = "sensor.zuhause_circuit_1_heating_curve"
+    body = {
+        "weather_source": "open_meteo",
+        "latitude": 50.0,
+        "longitude": 8.0,
+        "zones": [{"zone_id": MV_ZONE_2, "kind": "radiator", "heating_curve_entity": curve}],
+        "night_start": "00:00",
+        "night_end": "10:00",
+    }
+    details = {"surfaces": [{"kind": "radiator", "rated_w": 1600, "presetting": "6", "presetting_max": True}]}
+
+    saved = await app.http.put("/api/hems/settings", json=body)
+    room = await app.http.put(f"/api/rooms/{ROOM_A}", json=details)
+
+    assert saved.status_code == 200 and room.status_code == 200
+    assert app.settings.current.hems.zones[0].heating_curve_entity == curve
+    # A window chosen on the settings page stays, also 0:00-10:00 (the old default is taken over only from a
+    # settings file of an older version; N-4).
+    assert (app.settings.current.hems.night_start, app.settings.current.hems.night_end) == (time(0, 0), time(10, 0))
+    surfaces = next(item for item in app.settings.current.rooms if item.entity_id == ROOM_A).details.surfaces
+    assert surfaces[0].presetting_max
 
 
 async def test_the_plan_and_its_csv_come_over_the_api(app: App) -> None:

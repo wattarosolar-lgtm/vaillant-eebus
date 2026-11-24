@@ -343,7 +343,7 @@ def curve_advice(
         since = changed
     watts, supply_c, room_c = _by_time(power), _by_time(supply), _by_time(rooms_c)
     outside, flow_sp, zone_sp = _by_time(outdoor), _by_time(flow_setpoint), _by_time(zone_setpoint)
-    counted: list[tuple[float, float, float | None, float | None]] = []
+    counted: list[tuple[float, float, float | None, float | None, date]] = []
     per_day: dict[date, int] = {}
     for moment, offset in offsets:
         if moment < since or moment > now:
@@ -353,14 +353,16 @@ def curve_advice(
         out = outside.get(moment)
         if out is None:
             continue
-        counted.append((offset, out, flow_sp.get(moment), zone_sp.get(moment)))
         day = moment.astimezone(zone).date()
+        counted.append((offset, out, flow_sp.get(moment), zone_sp.get(moment), day))
         per_day[day] = per_day.get(day, 0) + 1
     hours_per_sample = SAMPLE.total_seconds() / 3600
     days = [day for day, count in per_day.items() if count * hours_per_sample >= ADVICE_MIN_DAY_HOURS]
     if len(days) < ADVICE_MIN_DAYS:
         return None
-    used = counted
+    # Only the days with enough hours count, as for the number of days (review 1.5.0).
+    chosen = set(days)
+    used = [item for item in counted if item[4] in chosen]
     mean = statistics.fmean(item[0] for item in used)
     if abs(mean) < ADVICE_FROM_K:
         return None

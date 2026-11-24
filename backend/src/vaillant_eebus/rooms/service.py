@@ -151,7 +151,7 @@ from vaillant_eebus.rooms.thermostats import (
     side_entities,
 )
 from vaillant_eebus.settings import OperatingMode, Room, Settings, SettingsStore
-from vaillant_eebus.state import StateHub
+from vaillant_eebus.state import StateHub, Zone
 from vaillant_eebus.write_gate import (
     ROOM_REASON_NAMES,
     Held,
@@ -1387,6 +1387,10 @@ class RoomControl:
                 room_c=statistics.fmean(temperatures) if temperatures else None,
                 restart_c=self._restart_c,
             )
+            if any(item.id == zone_config.zone_id and item.mode == "off" for item in self._device_zones()):
+                # The zone is switched off (the night, F1 or by hand): no water reaches its radiators, whatever
+                # the heat pump and the buffer do - nothing is undersupplied, nothing learned (review 1.5.0, M-9).
+                zone.supply = SupplyNow(HeatSupply.NONE, buffer_c=zone.supply.buffer_c)
             if zone.supply.usable:
                 zone.heat_since = zone.heat_since or now
             else:
@@ -2854,6 +2858,13 @@ class RoomControl:
         room = next((item for item in self._settings.current.rooms if item.entity_id == room_id), None)
         return room is not None and self._testing(room)
 
+    def _device_zones(self) -> list[Zone]:
+        """The heat pump's zones as it reports them now (none while it is not reachable)."""
+        heat_pump = self._state.current
+        if heat_pump is None or not heat_pump.available or not heat_pump.connected:
+            return []
+        return list(heat_pump.zones)
+
     def _testing(self, room: Room) -> bool:
         """A test run or a sweep has the room's thermostat now."""
         run = self._test
@@ -3014,13 +3025,6 @@ def _recommendation(
     if under >= 0.2:
         if at_max:
             return at_max_text
-        return "Oft unterversorgt bei offenem Ventil: die Voreinstellung größer prüfen (oder den Vorlauf höher)."
-    if over >= 0.7:
-        return "Meist überversorgt (Ventil fast zu): die Voreinstellung kann kleiner werden."
-    return None
-    under = sum(1 for room, opening, target in pairs if opening >= 90 and room <= target - 0.3) / len(pairs)
-    over = sum(1 for room, opening, target in pairs if opening <= 30 and room >= target) / len(pairs)
-    if under >= 0.2:
         return "Oft unterversorgt bei offenem Ventil: die Voreinstellung größer prüfen (oder den Vorlauf höher)."
     if over >= 0.7:
         return "Meist überversorgt (Ventil fast zu): die Voreinstellung kann kleiner werden."

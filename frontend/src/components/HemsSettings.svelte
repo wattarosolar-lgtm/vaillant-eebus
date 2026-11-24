@@ -83,11 +83,20 @@
     if (status === null || mode === status.mode || !status.available_modes.includes(mode)) {
       return;
     }
+    if (
+      mode === 'control' &&
+      !window.confirm(
+        'Energiemanagement auf Steuern: Funktionen, die selbst auf Steuern stehen, senden dann an die Wärmepumpe. ' +
+          'Fortfahren?',
+      )
+    ) {
+      return;
+    }
     switching = true;
     modeError = null;
     try {
       // Only the stage changes; unsaved settings stay in the form.
-      status = await setHemsMode(mode);
+      status = await setHemsMode(mode, mode === 'control');
     } catch (err) {
       modeError = err instanceof ApiError ? err.message : 'Die Stufe konnte nicht umgestellt werden.';
     } finally {
