@@ -280,8 +280,10 @@ kommt später neu auf dieser Grundlage.
 - **Vorschau:** Das Energiemanagement plant alle 15 Minuten neu und zeigt, was es tun würde: auf der Übersicht, auf
   der Seite **Plan** und im Protokoll („würde“). Es sendet nichts, auch nicht im Live-Betrieb.
 - **Steuern:** Was die Funktionen auf „Steuern“ planen, geht an die Wärmepumpe; Funktionen auf „Vorschau“ zeigen
-  weiter nur, was sie tun würden. Wirksam ist je Funktion die kleinere der beiden Stufen. Im Demo-Betrieb und ohne
-  die Anbindung myVAILLANT wird nichts gesendet.
+  weiter nur, was sie tun würden – und ändern auch an den anderen Funktionen nichts. Wirksam ist je Funktion die
+  kleinere der beiden Stufen. „Steuern“ fragt vorher nach. Im Demo-Betrieb und ohne die Anbindung myVAILLANT wird
+  nichts gesendet. Gesendet wird nur, was der Plan der laufenden Stunde sagt: Kurz nach jeder vollen Stunde und nach
+  einem Neustart wartet die App, bis er da ist; fehlt er länger als 30 Minuten, gibt sie ihre Zonen zurück.
 
 **Was die App beobachtet und lernt:**
 
@@ -426,14 +428,19 @@ Steuern):
     nicht vereist stillsteht; kommt bis 7:00 keine, bleibt es bei der Minimalleistung. Zurück auf **Auto** um das Ende
     des Fensters, früher, wenn ein Raum der Zone seinen erlaubten Verlust (Vorgabe 0,5 K, je Raum einstellbar) bis auf
     0,1 K erreicht, ein Raum 65 % Luftfeuchte erreicht oder der Frostschutz beginnt – dann Minimalleistung bis zum Ende.
+    Je Nacht wird höchstens einmal abgeschaltet; liegt ein Raum schon zu Beginn am erlaubten Verlust, bleibt es bei
+    der Minimalleistung.
   - **3 °C und darunter:** **Minimalleistung**, ohne dass die Wärmepumpe abschaltet. Die Heizkörper-Zone beginnt mit
-    der gemerkten Verschiebung (zuerst −1 K) und geht alle 20 Minuten um 0,5 K tiefer, bis der Puffer über den
-    Vorlauf-Soll steigt (Wärmepumpe am Minimum); dann einen Schritt zurück und halten. Bleibt die Wärmepumpe trotzdem
-    stehen, 1 K höher. Die Zone mit Fußbodenheizung bekommt −1 K, solange der Frostschutz sie an hält. Die App merkt
-    sich, wo es hielt, und beginnt in der nächsten Nacht dort.
-  - Aufgeheizt wird ab dem Ende des Fensters (kein Vorheizen); der Vorlauf (F2) hält derweil. Keine Absenkung in einer
-    Zone mit einem Raum ab 65 % Luftfeuchte oder mit vorgemerktem oder laufendem Testlauf. Die Raumthermostate behalten
-    ihr Soll.
+    der gemerkten Verschiebung (zuerst −1 K; stand der Vorlauf schon tiefer, dort) und geht alle 20 Minuten um 0,5 K
+    tiefer, bis der Puffer über den Vorlauf-Soll steigt (Wärmepumpe am Minimum); dann einen Schritt zurück und halten.
+    Bleibt die Wärmepumpe trotzdem stehen, 1 K höher. Ohne Puffer- und Vorlauf-Soll-Sensor bleibt es beim Start. Die
+    Zone mit Fußbodenheizung bekommt −1 K, solange der Frostschutz sie an hält. Die App merkt sich je Außentemperatur,
+    wo das Minimum lag (oder 0,5 K über einem Stopp), und beginnt in der nächsten solchen Nacht dort.
+  - Aufgeheizt wird ab dem Ende des Fensters (kein Vorheizen); der Vorlauf (F2) hält derweil bei 0 – nur wenn die
+    Nachtabsenkung auf „Steuern“ steht. Keine Absenkung in einer Zone mit einem Raum ab 65 % Luftfeuchte (wieder ab
+    unter 62 %) oder mit vorgemerktem oder laufendem Testlauf. Die Raumthermostate behalten ihr Soll; eine
+    ausgeschaltete Zone gilt in der Raumregelung als „keine nutzbare Wärme“ (nichts unterversorgt, nichts gelernt).
+  - Schaltet jemand eine Zone im Nachtfenster von Hand, ist die Nacht für diese Zone vorbei.
   - **Vorher umstellen:** Zeitprogramm der Zonen in myVAILLANT auf durchgehend Komfort (ohne Absenkfenster), Zonen auf
     **Auto** (in „Ein“ gibt es kein Quick-Veto), die Automation „Zonen auf Auto, wenn die App schweigt“ anlegen.
 - Abtaurisiko und Blockbetrieb (geplant für 1.6.0) stehen weiter nur im Plan.
@@ -450,10 +457,16 @@ In der Vorschau zählt die App, wie viele Befehle es gewesen wären.
 
 **Zurückgeben:** Geht das Energiemanagement oder eine Funktion von „Steuern“ weg, wechselt die App in den
 Demo-Betrieb oder stoppt sie, beendet sie nur ihre eigenen Quick-Vetos und setzt nur die Zonen, die sie selbst
-ausgeschaltet hat, zurück auf Auto. Stürzt die App ab, endet ein Quick-Veto von selbst (höchstens 4 h). Für eine
-ausgeschaltete Zone gibt es die Automation **„Zonen auf Auto, wenn die App schweigt“** (Karte Zonensteuerung →
-Vorlage anzeigen → kopieren; in Home Assistant unter Automationen → Automation erstellen → ⋮ → „In YAML bearbeiten“
-einfügen): Kommt 15 Minuten kein Lebenszeichen, setzt sie die Zonen, die die App ausgeschaltet hat, auf Auto.
+ausgeschaltet hat, zurück auf Auto. Lässt sich eine solche Zone vor dem Demo-Betrieb nicht auf Auto stellen
+(Cloud-Fehler), bleibt die App live und meldet es; bitte erneut versuchen oder die Zone in myVAILLANT auf Auto
+stellen. Stürzt die App ab, endet ein Quick-Veto von selbst (höchstens 4 h). Für eine ausgeschaltete Zone gibt es die
+Automation **„Zonen auf Auto, wenn die App schweigt“** (Karte Zonensteuerung → Vorlage anzeigen → kopieren; in Home
+Assistant unter Automationen → Automation erstellen → ⋮ → „In YAML bearbeiten“ einfügen): Kommt 15 Minuten kein
+Lebenszeichen, setzt sie die Zonen, die die App ausgeschaltet hat, auf Auto – nach einem Neustart von Home Assistant
+ohne App alle Zonen, die die App schalten darf. Wer die Vorlage vor dieser Version angelegt hat, ersetzt sie.
+
+Der Planer sendet ein Quick-Veto nur innerhalb des Bands der Zone um den Wert des Zeitprogramms und für 1 bis 4
+Stunden; das prüft auch die Schreibsperre.
 
 **Eigene Übersteuerung verlängern:** Läuft an einer Zone eine zeitweise Übersteuerung, lässt sie sich auf der
 Übersicht mit gleichem Soll für 1 bis 12 Stunden ab jetzt verlängern.

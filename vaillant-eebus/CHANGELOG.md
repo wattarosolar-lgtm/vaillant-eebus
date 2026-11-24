@@ -45,6 +45,25 @@ Alles startet auf Vorschau.
 - **Übersteuerung verlängern:** an der Zonen-Kachel eine Dauer von 1–12 h wählen und verlängern.
 - **Vor „Steuern“ umstellen:** Zeitprogramm der Zonen auf durchgehend Komfort, Zonen auf Auto, eigene Zone-1-Automation
   aus, Automation „Zonen auf Auto, wenn die App schweigt“ anlegen.
+- **Aus der Prüfung vor „Steuern“** (`pruefung-1.5.0.md`):
+  - Die Erkennung der Minimalleistung legte die App stündlich lahm (bei 21 Tagen Proben 47–136 s auf einem PC, in der
+    Ereignisschleife, auch in der Vorschau) – jetzt 0,1–0,2 s.
+  - Gesendet wird nur aus dem Plan der laufenden Stunde: Ein Plan von vor 5:00 schaltete um 5:00 schon ab; nach einem
+    Neustart wurden Quick-Veto und nächtliches Aus kurz zurückgenommen und neu gesendet. Fehlt der Plan 30 min, gibt
+    die App ihre Zonen zurück.
+  - Eine nachts ausgeschaltete Zone bleibt in der Hand der App, bis sie sichtbar wieder an ist: Nahm der Plan das Aus
+    zurück, während myVAILLANT noch den alten Wert zeigte, blieb die Zone sonst dauerhaft aus.
+  - Demo-Betrieb erst, wenn alle von der App ausgeschalteten Zonen wieder auf Auto stehen.
+  - Die Nachtabsenkung auf „Vorschau“ ändert nichts mehr am Vorlauf (F2 auf „Steuern“ endete sonst jeden Morgen um
+    5:30); auf „Steuern“ beginnt sie nicht höher als F2 und gibt F2 bei 0 zurück.
+  - Minimalleistung: ruhiges Soll seit dem letzten Schritt, Schritte im eigenen 20-min-Takt, Startwert je
+    Außentemperatur; nach einem Neustart im Fenster zählt eine laufende Pause nicht als „zu tief“.
+  - Feuchte-Sperre mit Rückkehr erst unter 62 %, höchstens ein Aus je Nacht, kein Aus nach einer Abtauung in einer
+    gesperrten Zone, eine Handänderung beendet die Nacht der Zone.
+  - Die Schreibsperre hält das Quick-Veto des Planers im Band der Zone und bei 1–4 h.
+  - Heizkurven-Entität und „Voreinstellung am Maximum“ werden jetzt gespeichert; ein 0–10-Uhr-Fenster aus den
+    Einstellungen bleibt; „Steuern“ braucht eine Bestätigung; eine ausgeschaltete Zone hat in der Raumregelung keine
+    nutzbare Wärme.
 
 ## 1.4.4
 
