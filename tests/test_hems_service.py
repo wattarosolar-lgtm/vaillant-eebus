@@ -25,7 +25,7 @@ from vaillant_eebus.energy import EnergyMeter
 from vaillant_eebus.ha_client import HomeAssistantClient
 from vaillant_eebus.hems.config import HemsSettings, PlannerMode, WeatherSource, ZoneConfig, ZoneKind
 from vaillant_eebus.hems.rules import Part
-from vaillant_eebus.hems.service import HemsService
+from vaillant_eebus.hems.service import HemsService, _Flow
 from vaillant_eebus.home_assistant import HomeAssistant
 from vaillant_eebus.log_store import LogCategory, LogStore
 from vaillant_eebus.myvaillant import MyVaillantLink, MyVaillantState
@@ -380,6 +380,7 @@ async def test_samples_feed_the_room_status(app: App) -> None:
 
 FLOW_SP_1 = "sensor.circuit_0_flow_setpoint"
 FLOW_SP_2 = "sensor.circuit_1_flow_setpoint"
+BUFFER = "sensor.buffer_top"
 
 
 def history(app: App, hours: float, *, valve: float, room_c: float = 21.0, until: datetime | None = None) -> None:
@@ -497,8 +498,10 @@ async def test_a_mild_morning_switches_the_zones_off_and_a_cold_room_brings_them
 async def test_a_cold_morning_goes_down_to_the_minimum_power_step_by_step(app: App) -> None:
     app.fake.set(FLOW_SP_1, "31.2", unit="°C")
     app.fake.set(FLOW_SP_2, "36.4", unit="°C")
+    app.fake.set(BUFFER, "34.0", unit="°C")
     configure(
         app.settings,
+        buffer_entity=BUFFER,
         zones=(
             ZoneConfig(MV_ZONE_1, kind=ZoneKind.FLOOR, flow_setpoint_entity=FLOW_SP_1),
             ZoneConfig(MV_ZONE_2, kind=ZoneKind.RADIATOR, flow_entity=FLOW_2, flow_setpoint_entity=FLOW_SP_2),
@@ -516,9 +519,9 @@ async def test_a_cold_morning_goes_down_to_the_minimum_power_step_by_step(app: A
     assert (zone2.mode, zone2.shift_k, zone2.off) == ("reduce", -1.0, False)
     # The executor sends from the plan: the window's start asks for a new plan at once.
     assert app.hems._wake.is_set()
-    # F2 holds in the window (the night runs first in each sample).
+    # The night only on "Vorschau": F2 goes on as before (review 1.5.0, M-1; on "Steuern" it holds, test below).
     flow = app.hems.status().flow[0]
-    assert (flow.offset_k, flow.holding) == (0.0, "Nachtabsenkung läuft")
+    assert flow.holding != "Nachtabsenkung läuft"
     # Zone 1 only with the frost protection.
     zone1 = night_of(app, MV_ZONE_1)
     assert zone1.shift_k == 0.0 and zone1.text == "Minimalleistung · Fußbodenheizung nur mit Frostschutz tiefer"
@@ -548,6 +551,55 @@ async def test_a_cold_morning_goes_down_to_the_minimum_power_step_by_step(app: A
     assert not night_of(app, MV_ZONE_2).active and night_of(app, MV_ZONE_2).shift_k == 0.0
 
 
+async def test_on_control_the_night_holds_f2_starts_no_higher_and_hands_back_at_0(app: App) -> None:
+    # Review 1.5.0, M-2: F2 had zone 2 at -2 K; the night started at -1 K (the zone went up) and after it F2 held
+    # its -2 K for up to 3 h of heating up.
+    configure(app.settings, mode=PlannerMode.CONTROL, night_mode=PlannerMode.CONTROL)
+    app.hems._flows[MV_ZONE_2] = _Flow(offset_k=-2.0)
+    morning(app, minute=31)
+    app.fake.open_meteo = open_meteo_hours(app.clock.now, celsius=-2.0)
+    await app.hems.plan_now()
+
+    await app.hems.sample()
+
+    assert night_of(app, MV_ZONE_2).shift_k == -2.0
+    flow = app.hems.status().flow[0]
+    assert (flow.offset_k, flow.holding) == (-2.0, "Nachtabsenkung läuft")
+
+    app.clock.now = app.clock.now.replace(hour=10, minute=0)
+    await app.hems.sample()
+    flow = app.hems.status().flow[0]
+    assert flow.offset_k == 0.0 and flow.holding is not None
+
+
+async def test_after_a_restart_in_the_window_a_running_pause_is_no_stop(app: App, tmp_path: Path) -> None:
+    # Review 1.5.0, M-7: the time of the last step was not saved; after a restart any pause counted as "too low".
+    configure(app.settings, mode=PlannerMode.CONTROL, night_mode=PlannerMode.CONTROL)
+    morning(app, minute=31)
+    app.fake.open_meteo = open_meteo_hours(app.clock.now, celsius=-2.0)
+    await app.hems.plan_now()
+    await app.hems.sample()
+    app.hems._save_state()
+    saved = json.loads((tmp_path / "hems_state.json").read_text(encoding="utf-8"))["nights"][MV_ZONE_2]
+    assert saved["stepped_at"] is not None
+
+    # A file of the state before the review has no time of the last step. The heat pump pauses since 5:25,
+    # before the window began; at 5:45 the app starts again.
+    del saved["stepped_at"]
+    (tmp_path / "hems_state.json").write_text(json.dumps({"nights": {MV_ZONE_2: saved}}), encoding="utf-8")
+    app.hems.cycles.feed_power(app.clock.now - timedelta(minutes=8), 600.0)
+    app.hems.cycles.feed_power(app.clock.now - timedelta(minutes=6), 0.0)
+    app.clock.now += timedelta(minutes=14)
+    app.hems._nights.clear()
+    app.hems._load_state()
+    await app.hems.sample()
+
+    zone2 = night_of(app, MV_ZONE_2)
+    assert zone2.shift_k == -1.0 and "zu tief" not in zone2.text
+    # Without the buffer and the flow setpoint the night stays at its start (review 1.5.0, N-2).
+    assert "ohne Puffer und Vorlauf-Soll" in zone2.text
+
+
 async def test_a_humid_room_keeps_its_zone_out_of_the_night(app: App) -> None:
     morning(app)
     app.fake.open_meteo = open_meteo_hours(app.clock.now, celsius=4.0)
@@ -561,6 +613,21 @@ async def test_a_humid_room_keeps_its_zone_out_of_the_night(app: App) -> None:
     assert not zone2.active and not zone2.off
     assert zone2.text == "keine Nachtabsenkung: Feuchteschutz: Raum A"
     assert night_of(app, MV_ZONE_1).off
+
+    # Review 1.5.0, M-4: a zone kept out does not go off after a defrost it waited for.
+    app.hems._nights[MV_ZONE_2].waiting = "Aus direkt nach der nächsten Abtauung"
+    app.hems._night_after_defrost(app.clock.now)
+    assert not night_of(app, MV_ZONE_2).off
+
+    # M-10: free again only below 62 % - and then no second off in this window, the minimum power instead.
+    for humidity, blocked in (("63", True), ("61", False)):
+        app.fake.change(ROOM_A_HUMIDITY, humidity)
+        await eventually(lambda value=humidity: app.home.hems_sources.number(ROOM_A_HUMIDITY) == float(value))  # type: ignore[misc]
+        app.clock.now += timedelta(minutes=5)
+        await app.hems.sample()
+        zone2 = night_of(app, MV_ZONE_2)
+        assert (zone2.text.startswith("keine Nachtabsenkung"), zone2.off) == (blocked, False)
+    assert "kein Abschalten: Feuchteschutz: Raum A" in night_of(app, MV_ZONE_2).text
 
 
 # --- API ------------------------------------------------------------------------------------

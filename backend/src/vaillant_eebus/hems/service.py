@@ -81,6 +81,7 @@ from vaillant_eebus.hems.night import (
     ReduceInputs,
     RoomNow,
     at_minimum,
+    band_name,
     hot_water,
     humid,
     minimum_by_band,
@@ -399,13 +400,13 @@ class _Zone1:
     check_at: datetime | None = None
 
 
-def _night_text(state: _NightZone) -> str:
+def _night_text(state: _NightZone, zone: tzinfo) -> str:
     if not state.active:
         return "außerhalb des Nachtfensters"
     if state.blocked is not None:
         return f"keine Nachtabsenkung: {state.blocked}"
     if state.off:
-        return f"aus seit {state.off_since:%H:%M} Uhr" if state.off_since else "aus"
+        return f"aus seit {state.off_since.astimezone(zone):%H:%M} Uhr" if state.off_since else "aus"
     parts = [NIGHT_MODE_NAMES[state.mode] if state.mode else "Nacht"]
     if state.waiting:
         parts.append(state.waiting)
@@ -477,9 +478,13 @@ class _NightZone:
     off_done: str | None = None
     waiting: str | None = None
     blocked: str | None = None
+    # Kept out for humidity (released only below 62 %, night.humid).
+    humid: bool = False
     ended_at: datetime | None = None
-    # The shift a radiator zone starts with (K > 0), learned from the last windows.
+    # The shift this window started with (K > 0), and per outdoor band what the last windows taught: where the
+    # minimum was reached, or 0.5 K above where the heat pump stopped (review 1.5.0, N-5).
     start_k: float = START_K
+    starts: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -1200,7 +1205,9 @@ class HemsService:
                 flow.bottleneck_at = now
             recent = await self.samples.series_async(names, now - FLOW_RECENT)
             rooms = {room.entity_id: _room_samples(room, recent) for room in members}
-            current = flow.bottleneck or snapshot(list(rooms.values()), now)
+            # The long-term bottleneck may have left the zone since it was found (within the hour): the snapshot.
+            known = flow.bottleneck if flow.bottleneck is not None and flow.bottleneck.room_id in rooms else None
+            current = known or snapshot(list(rooms.values()), now)
             temperatures = [value for room in members if (value := room_celsius(self.sources.get(room.entity_id)))]
             heat_pump = heat_from_pump(
                 self._power_now(),
@@ -1268,9 +1275,10 @@ class HemsService:
 
     def _flow_hold(self, zone_id: str, now: datetime) -> str | None:
         """Something else holds the radiator zone's flow now: the night setback, and heating up after it until the
-        rooms are back (0.2 K) or 3 h are over (F3)."""
+        rooms are back (0.2 K) or 3 h are over (F3). Only while the night is on "Steuern": a night on
+        "Vorschau" changes nothing at the zones (review 1.5.0, M-1)."""
         state = self._nights.get(zone_id)
-        if state is None:
+        if state is None or self._settings.current.hems.effective(Function.NIGHT) is not PlannerMode.CONTROL:
             return None
         if state.active and state.blocked is None:
             return "Nachtabsenkung läuft"
@@ -1328,12 +1336,23 @@ class HemsService:
             weather = {hour.start: hour for hour in forecast.hours} if forecast is not None else {}
             frost = frozenset(frost_hours(list(weather.values()), self._frost))
             window = plan_window(bounds, weather, frost)
-            start_k = state.start_k
+            starts = state.starts
+            band = band_name(window.mean_c)
+            start_k = starts.get(band, START_K) if band is not None else START_K
             self._nights[zone.zone_id] = state = _NightZone(
-                day=day, mode=window.mode, mean_c=window.mean_c, active=True, start_k=start_k
+                day=day, mode=window.mode, mean_c=window.mean_c, active=True, start_k=start_k, starts=starts
             )
             if zone.kind is ZoneKind.RADIATOR:
-                state.shift_k, state.stepped_at = -min(start_k, zone.down_k), now
+                start = -min(start_k, zone.down_k)
+                flow = self._flows.get(zone.zone_id)
+                if (
+                    settings.hems.effective(Function.NIGHT) is PlannerMode.CONTROL
+                    and flow is not None
+                    and flow.offset_k < start
+                ):
+                    # F2 had the zone lower already: the night does not raise it (review 1.5.0, M-2).
+                    start = max(flow.offset_k, -zone.down_k)
+                state.shift_k, state.stepped_at = start, now
             self._night_log(
                 f"{label}: {window.reason()}, {bounds[0]:%H:%M} bis {bounds[1]:%H:%M} Uhr"
                 + (f", Start {_signed(state.shift_k)} K" if state.shift_k else "")
@@ -1354,12 +1373,18 @@ class HemsService:
             if room.zone_id == zone.zone_id
         ]
         guard = self._night_guard(zone.zone_id) if self._night_guard is not None else None
-        blocked = humid(rooms) or guard
+        wet = humid(rooms, blocked=state.humid)
+        state.humid = wet is not None
+        blocked = wet or guard
         if blocked != state.blocked and blocked is not None:
             self._night_log(f"{label} ohne Nachtabsenkung: {blocked}.")
         state.blocked = blocked
         if blocked is not None:
-            state.off, state.shift_k = False, 0.0
+            # Nothing waits for a defrost meanwhile; and off only once a window: after a block the zone stays at
+            # the minimum power (review 1.5.0, M-4 and M-10).
+            state.off, state.shift_k, state.waiting = False, 0.0, None
+            if state.mode is NightMode.OFF and state.off_done is None:
+                state.off_done = blocked
             return
         if state.mode is NightMode.OFF and state.off_done is None:
             self._night_off(label, state, rooms, now)
@@ -1384,6 +1409,12 @@ class HemsService:
             state.off_done, state.waiting = "Frostschutz der Anlage aktiv", None
             self._night_log(f"{label}: kein Abschalten, der Frostschutz ist aktiv; Minimalleistung.")
             return
+        early = off_end(rooms, False)
+        if early is not None:
+            # A room at its loss already would bring the zone back with the next sample (review 1.5.0, M-10).
+            state.off_done, state.waiting = early, None
+            self._night_log(f"{label}: kein Abschalten ({early}); Minimalleistung.")
+            return
         start = off_start(now, icing=self._icing(now), last_defrost_end=self._last_defrost_end(), zone=self._zone)
         if start.off:
             state.off, state.off_since, state.waiting = True, now, None
@@ -1396,9 +1427,17 @@ class HemsService:
             state.waiting = start.waiting
 
     def _night_after_defrost(self, now: datetime) -> None:
-        """A defrost just ended: zones waiting for it go off now."""
+        """A defrost just ended: zones waiting for it go off now (not when kept out of the night meanwhile)."""
+        if self._settings.current.hems.effective(Function.NIGHT) is PlannerMode.OFF:
+            return
         for zone_id, state in self._nights.items():
-            if state.waiting is None or state.off or state.off_done is not None:
+            if (
+                state.waiting is None
+                or state.off
+                or state.off_done is not None
+                or not state.active
+                or state.blocked is not None
+            ):
                 continue
             start = off_start(now, icing=True, last_defrost_end=self._last_defrost_end(), zone=self._zone)
             if start.off:
@@ -1425,8 +1464,21 @@ class HemsService:
             newest is not None
             and bool(targets)
             and hems.buffer_entity is not None
-            and at_minimum(dict(recent["power"]), dict(recent["buffer"]), target, recent["dhw"], defrosts, newest)
+            and at_minimum(
+                dict(recent["power"]),
+                dict(recent["buffer"]),
+                target,
+                recent["dhw"],
+                defrosts,
+                newest,
+                steady_since=state.stepped_at,
+            )
         )
+        held = state.held
+        if held is None and (not targets or hems.buffer_entity is None):
+            # Without the buffer and the flow setpoint there is no sign of the minimum: no steps down, only the
+            # start and the way up after a stop (review 1.5.0, N-2).
+            held = f"ohne Puffer und Vorlauf-Soll fest bei {_signed(state.shift_k)} K"
         stats = self.cycles.stats()
         # Only a stop after the last step counts (a pause that ran already says nothing about the step).
         stopped = (
@@ -1457,7 +1509,7 @@ class HemsService:
                 busy=busy,
                 zone1_gap_k=gap,
                 zone1_unknown=unknown,
-                held=state.held,
+                held=held,
             )
         )
         state.note = step.note
@@ -1467,14 +1519,33 @@ class HemsService:
             state.shift_k, state.stepped_at = step.shift_k, now
             self._night_log(f"{label} Nacht: {_signed(step.shift_k)} K" + (f" ({step.note})." if step.note else "."))
         if step.held is not None and state.held is None:
-            state.held, state.held_shift_k = step.held, state.shift_k
+            state.held = step.held
+            if step.minimum:
+                # Only the minimum teaches the next start (a band used up or zone 1 says nothing about it).
+                state.held_shift_k = state.shift_k
             self._night_log(f"{label} Nacht hält: {step.held}.")
 
     def _end_night(self, zone: ZoneConfig, state: _NightZone, now: datetime) -> None:
         """The window ended: learn where to start next time; the zone goes back to its program."""
         label = self._labels().get(zone.zone_id, zone.zone_id)
-        if zone.kind is ZoneKind.RADIATOR and state.mode is not None:
-            state.start_k = next_start(state.held_shift_k, state.stopped_at_k, zone.down_k, state.start_k)
+        band = band_name(state.mean_c)
+        if (
+            zone.kind is ZoneKind.RADIATOR
+            and band is not None
+            and (state.held_shift_k is not None or state.stopped_at_k is not None)
+        ):
+            learned = next_start(state.held_shift_k, state.stopped_at_k, zone.down_k, state.start_k)
+            state.starts = {**state.starts, band: learned}
+        flow = self._flows.get(zone.zone_id)
+        if (
+            state.active
+            and state.blocked is None
+            and flow is not None
+            and flow.offset_k < 0
+            and self._settings.current.hems.effective(Function.NIGHT) is PlannerMode.CONTROL
+        ):
+            # Heating up starts from 0, not from F2's shift of the evening before; F2 holds there (M-2).
+            flow.offset_k, flow.changed_at, flow.reason = 0.0, now, "nach der Nachtabsenkung bei 0"
         if state.active and state.blocked is None:
             self._night_log(f"{label}: Nachtabsenkung zu Ende, zurück auf das Zeitprogramm.")
         state.active, state.shift_k, state.off, state.waiting, state.ended_at = False, 0.0, False, None, now
@@ -1521,7 +1592,7 @@ class HemsService:
                     shift_k=state.shift_k,
                     off=state.off,
                     off_since=state.off_since if state.off else None,
-                    text=_night_text(state),
+                    text=_night_text(state, self._zone),
                     start_k=state.start_k,
                     controlled=controlled,
                 )
@@ -1780,7 +1851,7 @@ class HemsService:
                     night_shift_k=night.shift_k if night is not None else 0.0,
                     night_off=night is not None and night.off,
                     night_block=night.blocked if night is not None else None,
-                    night_start_k=night.start_k if night is not None else START_K,
+                    night_starts=dict(night.starts) if night is not None else {},
                 )
             )
         return result
@@ -2119,20 +2190,34 @@ class HemsService:
                     jumped_at=datetime.fromisoformat(entry["jumped_at"]) if entry.get("jumped_at") else None,
                     curve_text=entry.get("curve_text") if isinstance(entry.get("curve_text"), str) else None,
                 )
+            loaded = self._clock()
             for zone_id, entry in raw.get("nights", {}).items():
+                stepped = datetime.fromisoformat(entry["stepped_at"]) if entry.get("stepped_at") else None
+                active = bool(entry.get("active"))
                 self._nights[zone_id] = _NightZone(
                     day=date.fromisoformat(entry["day"]) if entry.get("day") else None,
                     mode=NightMode(entry["mode"]) if entry.get("mode") else None,
                     mean_c=entry.get("mean_c"),
-                    active=bool(entry.get("active")),
+                    active=active,
                     shift_k=float(entry.get("shift_k") or 0.0),
+                    # Without the time of the last step (state before the review) the start counts as one: a
+                    # pause running at the start is no "too low" (review 1.5.0, M-7).
+                    stepped_at=stepped or (loaded if active else None),
                     held=entry.get("held"),
                     held_shift_k=entry.get("held_shift_k"),
+                    stopped_at_k=entry.get("stopped_at_k"),
                     off=bool(entry.get("off")),
                     off_since=datetime.fromisoformat(entry["off_since"]) if entry.get("off_since") else None,
                     off_done=entry.get("off_done"),
+                    waiting=entry.get("waiting"),
+                    humid=bool(entry.get("humid")),
                     ended_at=datetime.fromisoformat(entry["ended_at"]) if entry.get("ended_at") else None,
                     start_k=float(entry.get("start_k") or START_K),
+                    starts={
+                        str(band): float(value)
+                        for band, value in (entry.get("starts") or {}).items()
+                        if isinstance(value, int | float) and not isinstance(value, bool)
+                    },
                 )
         except FileNotFoundError:
             return
@@ -2158,13 +2243,18 @@ class HemsService:
                     "mean_c": state.mean_c,
                     "active": state.active,
                     "shift_k": state.shift_k,
+                    "stepped_at": state.stepped_at.isoformat() if state.stepped_at else None,
                     "held": state.held,
                     "held_shift_k": state.held_shift_k,
+                    "stopped_at_k": state.stopped_at_k,
                     "off": state.off,
                     "off_since": state.off_since.isoformat() if state.off_since else None,
                     "off_done": state.off_done,
+                    "waiting": state.waiting,
+                    "humid": state.humid,
                     "ended_at": state.ended_at.isoformat() if state.ended_at else None,
                     "start_k": state.start_k,
+                    "starts": state.starts,
                 }
                 for zone_id, state in self._nights.items()
             },

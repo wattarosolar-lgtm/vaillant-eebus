@@ -16,6 +16,7 @@ from vaillant_eebus.hems.night import (
     ReduceInputs,
     RoomNow,
     at_minimum,
+    band_name,
     hot_water,
     humid,
     minimum_by_band,
@@ -207,6 +208,40 @@ def test_at_minimum_needs_the_pump_running() -> None:
 
     assert at_minimum(dict(power), dict(buffer), dict(target), [], [], local(12, 40))
     assert not at_minimum(standing, dict(buffer), dict(target), [], [], local(12, 40))
+
+
+def test_humidity_keeps_a_zone_out_until_below_62_and_bands_name_the_start() -> None:
+    # Review 1.5.0: no switching to and fro at 65 % (M-10); the start of the minimum power per band (N-5).
+    rooms = [RoomNow("Bad", 21.0, 21.0, 0.5, 63.0)]
+
+    assert humid(rooms) is None
+    assert humid(rooms, blocked=True) == "Feuchteschutz: Bad"
+    assert humid([replace(rooms[0], humidity=61.9)], blocked=True) is None
+    assert [band_name(value) for value in (-4.0, 0.0, 2.9, 3.0, 9.0, None)] == [
+        "unter 0 °C",
+        "0 bis 3 °C",
+        "0 bis 3 °C",
+        "3 bis 7 °C",
+        "ab 7 °C",
+        None,
+    ]
+
+
+def test_only_the_minimum_teaches_the_next_start() -> None:
+    base = ReduceInputs(
+        now=local(6),
+        shift_k=-1.5,
+        stepped_at=local(5, 30),
+        band_k=2.0,
+        stopped=False,
+        at_minimum=True,
+        busy=None,
+        zone1_gap_k=3.0,
+    )
+
+    assert reduce_step(base).minimum
+    assert not reduce_step(replace(base, at_minimum=False, shift_k=-2.0)).minimum
+    assert not reduce_step(replace(base, at_minimum=False, zone1_gap_k=0.5)).minimum
 
 
 def test_learning_from_21_days_of_samples_is_quick() -> None:

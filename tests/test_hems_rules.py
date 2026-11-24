@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from vaillant_eebus.hems.config import HemsSettings, ZoneConfig, ZoneKind
 from vaillant_eebus.hems.defrost import RiskHour, RiskLevel
 from vaillant_eebus.hems.forecast import WeatherHour
-from vaillant_eebus.hems.rules import Part, Plan, PlanHour, PlanInputs, RoomInput, ZoneInput, make_plan
+from vaillant_eebus.hems.rules import Part, Plan, PlanHour, PlanInputs, RoomInput, ZoneInput, make_plan, shift_of
 from vaillant_eebus.room_data import RoomDetails
 
 LOCAL = timezone(timedelta(hours=1), "CET")
@@ -174,7 +174,10 @@ def test_in_the_window_the_night_alone_shifts_the_zone() -> None:
     )
 
     assert shift(result.hours[0], live) == -1.0
-    assert result.hours[0].zones[1].parts == {Part.NIGHT: -1.0}
+    assert result.hours[0].zones[1].parts == {Part.NIGHT: -1.0, Part.FLOW: -0.5}
+    # The night only on "Vorschau": the executor carries out F2's part alone (review 1.5.0, M-1).
+    only_flow = frozenset({Part.FLOW, Part.AHEAD, Part.WARM})
+    assert shift_of(result.hours[0].zones[1].parts, live.config, 0.5, only_flow) == -0.5
     # After the window F2's shift is back.
     assert shift(result.hours[4], live) == -0.5
 

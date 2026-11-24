@@ -59,6 +59,8 @@ WAIT_UNTIL = time(7, 0)
 # Back on: a room this close to its allowed loss, or this humid.
 LOSS_MARGIN_K = 0.1
 HUMID_FROM = 65.0
+# A zone kept out of the night for humidity comes back in only below this (no switching to and fro at 65 %).
+HUMID_FREE_BELOW = 62.0
 # Outdoor bands of the minimum power (lower bounds; the first is open downwards).
 MIN_BANDS = (-100.0, 0.0, 3.0, 7.0)
 MIN_BAND_NAMES = ("unter 0 °C", "0 bis 3 °C", "3 bis 7 °C", "ab 7 °C")
@@ -154,6 +156,8 @@ class ReduceStep:
     # Set when it holds from now on for the rest of the window.
     held: str | None
     note: str | None
+    # It holds because the minimum was reached (only that and a stop teach the next start).
+    minimum: bool = False
 
 
 def reduce_step(inputs: ReduceInputs) -> ReduceStep:
@@ -167,7 +171,9 @@ def reduce_step(inputs: ReduceInputs) -> ReduceStep:
     settled = inputs.stepped_at is None or inputs.now - inputs.stepped_at >= STEP_EVERY
     if inputs.at_minimum and settled:
         new = min(0.0, round(shift + STEP_K, 2))
-        return ReduceStep(new, new != shift, f"Minimum erreicht bei {_signed(shift)} K", "Puffer über dem Soll")
+        return ReduceStep(
+            new, new != shift, f"Minimum erreicht bei {_signed(shift)} K", "Puffer über dem Soll", minimum=True
+        )
     if not settled:
         return ReduceStep(shift, False, None, "nächster Schritt nach 20 min")
     if inputs.busy is not None:
@@ -385,9 +391,19 @@ def off_end(rooms: Sequence[RoomNow], frost_active: bool) -> str | None:
     return None
 
 
-def humid(rooms: Sequence[RoomNow]) -> str | None:
-    names = [room.name for room in rooms if room.humidity is not None and room.humidity >= HUMID_FROM]
+def humid(rooms: Sequence[RoomNow], *, blocked: bool = False) -> str | None:
+    """Rooms too humid for the night: from 65 %; a zone already kept out for it until all are below 62 %."""
+    limit = HUMID_FREE_BELOW if blocked else HUMID_FROM
+    names = [room.name for room in rooms if room.humidity is not None and room.humidity >= limit]
     return f"Feuchteschutz: {', '.join(names)}" if names else None
+
+
+def band_name(outdoor_c: float | None) -> str | None:
+    """The outdoor band of the minimum power a night's mean temperature falls in (the start is learned per band)."""
+    if outdoor_c is None:
+        return None
+    index = max(index for index, low in enumerate(MIN_BANDS) if outdoor_c >= low or index == 0)
+    return MIN_BAND_NAMES[index]
 
 
 def _number(value: float | None) -> str:

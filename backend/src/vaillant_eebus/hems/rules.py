@@ -32,7 +32,7 @@ from vaillant_eebus.hems.config import HemsSettings, ZoneConfig, ZoneKind
 from vaillant_eebus.hems.defrost import LEVEL_NAMES, RiskHour, RiskLevel
 from vaillant_eebus.hems.forecast import WeatherHour
 from vaillant_eebus.hems.house_model import DemandHour
-from vaillant_eebus.hems.night import START_K, ZONE1_K, NightMode, Window, plan_window, window_at
+from vaillant_eebus.hems.night import START_K, ZONE1_K, NightMode, Window, band_name, plan_window, window_at
 from vaillant_eebus.room_data import RoomDetails
 
 HOURS = 48
@@ -69,12 +69,13 @@ class ZoneInput:
     # Expected flow = a + b * outdoor (learned from the circuit's flow setpoint).
     flow_line: tuple[float, float] | None = None
     # The night control now (F3): active in the window, the zone's shift (K, <= 0) and whether it is switched off;
-    # why the zone has no setback (humid room, test run); the shift a radiator zone starts with (learned, K > 0).
+    # why the zone has no setback (humid room, test run); the shift a radiator zone starts with per outdoor band of
+    # the window's mean (learned, K > 0; START_K where none is learned).
     night_active: bool = False
     night_shift_k: float = 0.0
     night_off: bool = False
     night_block: str | None = None
-    night_start_k: float = START_K
+    night_starts: Mapping[str, float] = field(default_factory=dict)
 
 
 class Part(StrEnum):
@@ -189,15 +190,16 @@ def make_plan(inputs: PlanInputs) -> Plan:
                 elif _stores(hour.start, reduced) and config.kind is not ZoneKind.RADIATOR:
                     parts[Part.STORE] = settings.step_k
                     _add(reasons, "Vorher Wärme speichern (Abtaurisiko danach)")
-                active_night = night.zones.get(item.zone_id, 0.0)
-                if active_night or item.zone_id in night.off:
-                    # In the night window F3 alone decides the zone's shift (F2 holds, the rest waits).
-                    parts = {Part.NIGHT: active_night} if active_night else {}
-                elif item.flow_offset_k:
+                if item.flow_offset_k:
                     parts[Part.FLOW] = item.flow_offset_k
-                    if item.flow_reason:
+                    if item.flow_reason and item.zone_id not in night.zones and item.zone_id not in night.off:
                         _add(reasons, item.flow_reason)
-            shift = shift_of(parts, config, settings.step_k)
+                if item.zone_id in night.zones:
+                    # In the night window F3 alone decides the zone's shift while it is carried out (shift_of);
+                    # the other parts stay, so a night only on "Vorschau" leaves F2 as it is (review 1.5.0, M-1).
+                    parts[Part.NIGHT] = night.zones[item.zone_id]
+            off = item.zone_id in night.off
+            shift = 0.0 if off else shift_of(parts, config, settings.step_k)
             target = round(item.base_c + shift, 1) if item.base_c is not None else None
             flow = None
             if item.flow_line is not None and hour.temperature_c is not None:
@@ -210,9 +212,9 @@ def make_plan(inputs: PlanInputs) -> Plan:
                     target_c=target,
                     flow_c=flow,
                     block=block,
-                    night=bool(night.zones.get(item.zone_id)) or item.zone_id in night.off,
+                    night=item.zone_id in night.zones or off,
                     parts=parts,
-                    off=item.zone_id in night.off,
+                    off=off,
                 )
             )
         # The rooms keep their own setpoints at night (F3 lowers the zones; open valves keep the pump running).
@@ -271,7 +273,8 @@ def _night(hour: WeatherHour, inputs: PlanInputs, weather: Mapping[datetime, Wea
         elif live:
             if item.night_active and item.night_off:
                 off.add(item.zone_id)
-            elif item.night_active and item.night_shift_k:
+            elif item.night_active and (item.night_shift_k or item.config.kind is ZoneKind.RADIATOR):
+                # The radiator zone is the night's also at 0 (after a stop it stepped back): F2 waits.
                 zones[item.zone_id] = item.night_shift_k
         elif not this_hour:
             _planned(item, window, zones, off)
@@ -283,7 +286,9 @@ def _planned(item: ZoneInput, window: Window, zones: dict[str, float], off: set[
     if window.mode is NightMode.OFF:
         off.add(item.zone_id)
     elif item.config.kind is ZoneKind.RADIATOR:
-        zones[item.zone_id] = -min(item.night_start_k, item.config.down_k)
+        band = band_name(window.mean_c)
+        start = item.night_starts.get(band, START_K) if band is not None else START_K
+        zones[item.zone_id] = -min(start, item.config.down_k)
     elif item.config.kind is ZoneKind.FLOOR and window.frost:
         zones[item.zone_id] = -min(ZONE1_K, item.config.down_k)
 
@@ -359,8 +364,12 @@ def _warm_days(weather: Sequence[WeatherHour], limit_c: float, zone: tzinfo) -> 
 def shift_of(
     parts: Mapping[Part, float], config: ZoneConfig, step: float, only: frozenset[Part] | None = None
 ) -> float:
-    """The zone's shift from its parts (all, or only some): summed, within the band, on the step."""
-    total = sum(value for part, value in parts.items() if only is None or part in only)
+    """The zone's shift from its parts (all, or only some): summed, within the band, on the step.
+
+    The night (F3), when among the chosen parts, decides alone: in its window the other parts wait.
+    """
+    chosen = {part: value for part, value in parts.items() if only is None or part in only}
+    total = chosen[Part.NIGHT] if Part.NIGHT in chosen else sum(chosen.values())
     return _clamp(total, -config.down_k, config.up_k, step)
 
 
