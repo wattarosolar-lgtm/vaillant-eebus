@@ -3,6 +3,7 @@ and recognizing the heat pump's minimum power."""
 
 from __future__ import annotations
 
+import time as time_module
 from dataclasses import replace
 from datetime import UTC, datetime, time, timedelta, timezone
 
@@ -206,6 +207,38 @@ def test_at_minimum_needs_the_pump_running() -> None:
 
     assert at_minimum(dict(power), dict(buffer), dict(target), [], [], local(12, 40))
     assert not at_minimum(standing, dict(buffer), dict(target), [], [], local(12, 40))
+
+
+def test_learning_from_21_days_of_samples_is_quick() -> None:
+    # Review 1.5.0 (K-1): a scan of every series per sample made this quadratic - 136 s for 21 days of running in
+    # the event loop, every hour. Continuous running is the slowest case (every sample is checked in full).
+    moments = [local(0, day=1) + STEP * index for index in range(21 * 288)]
+    power = [(moment, 1000.0) for moment in moments]
+    buffer = [(moment, 33.0 + (index % 12) * 0.3) for index, moment in enumerate(moments)]
+    target = [(moment, 33.0) for moment in moments]
+    outdoor = [(moment, -2.0) for moment in moments]
+
+    began = time_module.perf_counter()
+    phases = minimum_phases(power=power, buffer=buffer, target=target, outdoor=outdoor, dhw=[], defrosts=[])
+
+    assert phases
+    assert time_module.perf_counter() - began < 2.0
+
+
+def test_after_a_step_the_setpoint_counts_as_steady_from_the_next_sample() -> None:
+    # Review 1.5.0 (M-3): a step every 20 min and a setpoint steady for 20 min kept the step's own sample in the
+    # window, so the minimum was never seen between two steps. Live, only the samples after the step count.
+    step = local(6)
+    moments = [step + STEP * index for index in range(-6, 5)]
+    power = {moment: 700.0 for moment in moments}
+    target = {moment: 36.4 if moment <= step else 35.7 for moment in moments}
+    buffer = {moment: 36.0 + 0.15 * max(0, (moment - step) // STEP) for moment in moments}
+    now = step + 4 * STEP
+
+    assert not at_minimum(power, buffer, target, [], [], now)
+    assert at_minimum(power, buffer, target, [], [], now, steady_since=step)
+    # Fewer than three samples since the step: not yet.
+    assert not at_minimum(power, buffer, target, [], [], step + 2 * STEP, steady_since=step)
 
 
 # --- switching off ------------------------------------------------------------------------------------------

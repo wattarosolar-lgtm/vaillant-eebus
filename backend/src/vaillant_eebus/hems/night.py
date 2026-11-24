@@ -22,8 +22,9 @@ setpoint while that stays the same (warm days show them at every run).
 
 from __future__ import annotations
 
+import bisect
 import statistics
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, tzinfo
 from enum import StrEnum
@@ -198,6 +199,34 @@ class MinimumPhase:
     outdoor_c: float | None
 
 
+class _Line:
+    """A series sorted by time: windows by bisection instead of a scan per sample (review 1.5.0, K-1: the scans
+    made the hourly learning quadratic, 47-136 s on 21 days of samples, all of it in the event loop)."""
+
+    __slots__ = ("times", "values")
+
+    def __init__(self, series: Iterable[tuple[datetime, float]]) -> None:
+        items = sorted(series, key=lambda item: item[0])
+        self.times = [moment for moment, _ in items]
+        self.values = [value for _, value in items]
+
+    def _span(self, low: datetime, high: datetime, open_low: bool) -> tuple[int, int]:
+        start = bisect.bisect_right(self.times, low) if open_low else bisect.bisect_left(self.times, low)
+        return start, bisect.bisect_right(self.times, high)
+
+    def between(self, low: datetime, high: datetime, *, open_low: bool = False) -> list[float]:
+        start, end = self._span(low, high, open_low)
+        return self.values[start:end]
+
+    def points(self, low: datetime, high: datetime) -> list[tuple[datetime, float]]:
+        start, end = self._span(low, high, False)
+        return list(zip(self.times[start:end], self.values[start:end], strict=True))
+
+    def at(self, moment: datetime) -> float | None:
+        index = bisect.bisect_left(self.times, moment)
+        return self.values[index] if index < len(self.times) and self.times[index] == moment else None
+
+
 def minimum_phases(
     *,
     power: Series,
@@ -209,16 +238,15 @@ def minimum_phases(
     since: datetime | None = None,
 ) -> list[MinimumPhase]:
     """Samples in which the heat pump ran at its minimum: the buffer above a steady flow setpoint."""
-    watts, top, aim, outside = dict(power), dict(buffer), dict(target), dict(outdoor)
-    hot = sorted(dhw)
-    times = sorted(watts)
-    result = []
+    watts, top, aim, hot = _Line(power), _Line(buffer), _Line(target), _Line(dhw)
+    outside = dict(outdoor)
     defrost_times = sorted(defrosts)
-    for moment in times:
+    result = []
+    for moment in watts.times:
         if since is not None and moment < since:
             continue
-        if at_minimum(watts, top, aim, hot, defrost_times, moment):
-            recent = [value for at, value in watts.items() if timedelta(0) <= moment - at < timedelta(minutes=10)]
+        if _at_minimum(watts, top, aim, hot, defrost_times, moment):
+            recent = watts.between(moment - timedelta(minutes=10), moment, open_low=True)
             result.append(MinimumPhase(moment, round(statistics.fmean(recent), 1), outside.get(moment)))
     return result
 
@@ -230,28 +258,62 @@ def at_minimum(
     dhw: Series,
     defrosts: Sequence[datetime],
     moment: datetime,
+    *,
+    steady_since: datetime | None = None,
 ) -> bool:
     """At this sample: running for 10 min, flow setpoint steady 20 min, the buffer rising (0.2 K in 10 min) and
     0.5 K above it, no defrost within 15 min and no hot water within 20 min. A buffer that only stays above the
-    setpoint (sensor offset, slow mixing) is no minimum: the user's sign is the rise (24.11.2026)."""
-    running = [value for at, value in power.items() if timedelta(0) <= moment - at <= RUNNING_FOR]
+    setpoint (sensor offset, slow mixing) is no minimum: the user's sign is the rise (24.11.2026).
+
+    steady_since (the live control): the setpoint counts as steady from the samples after the last step on, at
+    least three of them - a step every 20 min would otherwise always keep its own old setpoint in the window
+    (review 1.5.0, M-3)."""
+    return _at_minimum(
+        _Line(power.items()),
+        _Line(buffer.items()),
+        _Line(target.items()),
+        _Line(dhw),
+        sorted(defrosts),
+        moment,
+        steady_since=steady_since,
+    )
+
+
+def _at_minimum(
+    power: _Line,
+    buffer: _Line,
+    target: _Line,
+    dhw: _Line,
+    defrosts: Sequence[datetime],
+    moment: datetime,
+    *,
+    steady_since: datetime | None = None,
+) -> bool:
+    running = power.between(moment - RUNNING_FOR, moment)
     if len(running) < 2 or min(running) < RUNNING_W:
         return False
-    aims = [value for at, value in target.items() if timedelta(0) <= moment - at <= TARGET_STEADY_FOR]
+    low, after_step = moment - TARGET_STEADY_FOR, False
+    if steady_since is not None and steady_since >= low:
+        low, after_step = steady_since, True
+    aims = target.between(low, moment, open_low=after_step)
     if len(aims) < 3 or max(aims) - min(aims) > TARGET_STEADY_K:
         return False
-    now_top = buffer.get(moment)
-    before = [value for at, value in buffer.items() if timedelta(minutes=9) <= moment - at <= timedelta(minutes=11)]
+    now_top = buffer.at(moment)
+    before = buffer.between(moment - timedelta(minutes=11), moment - timedelta(minutes=9))
     if now_top is None or not before or now_top < aims[-1] + OVERSHOOT_K or now_top < before[0] + RISING_K:
         return False
-    if any(abs(moment - at) <= DEFROST_AROUND for at in defrosts):
+    index = bisect.bisect_left(defrosts, moment - DEFROST_AROUND)
+    if index < len(defrosts) and defrosts[index] <= moment + DEFROST_AROUND:
         return False
-    return not hot_water(dhw, moment)
+    return not _hot_water(dhw.points(moment - DHW_AFTER - timedelta(minutes=10), moment))
 
 
 def hot_water(dhw: Series, moment: datetime) -> bool:
     """The cylinder warmed by DHW_RISE_K within 10 min in the last DHW_AFTER (a charge)."""
-    recent = [(at, value) for at, value in dhw if timedelta(0) <= moment - at <= DHW_AFTER + timedelta(minutes=10)]
+    return _hot_water(_Line(dhw).points(moment - DHW_AFTER - timedelta(minutes=10), moment))
+
+
+def _hot_water(recent: Sequence[tuple[datetime, float]]) -> bool:
     for index, (at, value) in enumerate(recent):
         for later, other in recent[index + 1 :]:
             if later - at <= timedelta(minutes=10) and other - value >= DHW_RISE_K:
