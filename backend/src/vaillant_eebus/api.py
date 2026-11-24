@@ -596,9 +596,19 @@ def create_app(
         )
 
     async def to_demo() -> None:
-        """Before demo mode: the zones and thermostats are handed back while still live."""
+        """Before demo mode: the zones and thermostats are handed back while still live.
+
+        A zone the planner switched off and could not set back to auto keeps the app live: in demo mode nothing
+        is sent any more and the life sign goes on, so it would stay off (review 1.5.0, H-3).
+        """
         if executor is not None and gate.mode is OperatingMode.LIVE:
-            await executor.release("Demo-Betrieb")
+            left = await executor.release("Demo-Betrieb")
+            if left:
+                raise WriteRejected(
+                    409,
+                    f"{', '.join(left)} ließ sich nicht wieder auf Auto stellen; der Betrieb bleibt Live. Bitte "
+                    "erneut versuchen oder die Zone in myVAILLANT auf Auto stellen.",
+                )
         if rooms is not None and gate.mode is OperatingMode.LIVE:
             await rooms.before_demo()
 

@@ -44,8 +44,9 @@ from typing import Any
 
 from vaillant_eebus.cloud_budget import BudgetStatus
 from vaillant_eebus.ha_export import PREFIX, Sensor
-from vaillant_eebus.hems.config import Function, HemsSettings, PlannerMode
+from vaillant_eebus.hems.config import Function, HemsSettings, PlannerMode, ZoneConfig
 from vaillant_eebus.hems.forecast import hour_start
+from vaillant_eebus.hems.night import window_at
 from vaillant_eebus.hems.rules import Part, Plan, PlanHour, ZoneHour, shift_of
 from vaillant_eebus.hems.service import HemsService
 from vaillant_eebus.log_store import LogCategory, LogStore
@@ -88,6 +89,11 @@ RETRY_AFTER = timedelta(minutes=5)
 # Stopping: at most this long for ending the quick vetos and setting zones back to auto.
 RELEASE_TIMEOUT_S = 15.0
 ACTIONS_KEPT = 30
+# The plan counts only when it was made in the hour now and is at most this old (made every 15 min): a plan from
+# before the hour holds that hour as planned, not as the live night control decides it (review 1.5.0, H-1/H-2).
+PLAN_FRESH = timedelta(minutes=30)
+# Without a usable plan this long the executor gives its zones back (planning fails, no forecast ...).
+PLAN_LOST = timedelta(minutes=30)
 
 # Which function's stage decides about a part of the shift. Defrost and store (block operation, 1.6.0) are not
 # carried out yet.
@@ -207,6 +213,10 @@ class ZoneExecutor:
         self._zone1_halted = False
         self._automation: tuple[date, int] | None = None
         self._alive_at: datetime | None = None
+        self._started_at = clock()
+        # When a usable plan was last there; and whether the zones were given back for want of one.
+        self._plan_ok_at: datetime | None = None
+        self._plan_lost = False
         self._wake = asyncio.Event()
         self._lock = asyncio.Lock()
         self._load()
@@ -255,24 +265,65 @@ class ZoneExecutor:
                     self._problems.append("Im Demo-Betrieb sendet der Planer nichts; er zeigt, was er senden würde.")
             for zone in heat_pump.zones:
                 self._observe(self._zones.setdefault(zone.id, _Zone()), zone, heat_pump, now)
-            plan = self._hems.plan
+            plan, lost = self._usable_plan(now)
             for zone in heat_pump.zones:
                 record = self._zones[zone.id]
                 record.waiting = None
-                await self._night_mode(zone, record, hems, plan, now)
-                await self._quick_veto(zone, record, hems, plan, now)
-                await self._preview_quick_veto(zone, record, hems, plan, now)
+                hour = _zone_hour(plan, zone.id, now)
+                # Without the zone in a usable plan nothing is decided from the plan (unknown is not "no
+                # shift"); only when it is lost for good the zones go back to their own control.
+                known = hour is not None or lost
+                switched = await self._night_mode(zone, record, hems, hour, known, now)
+                if not switched:
+                    # A zone switched off or back now: its quick veto waits for the next pass.
+                    await self._quick_veto(zone, record, hems, hour, known, plan, now)
+                await self._preview_quick_veto(zone, record, hems, hour, known, now)
             await self._zone1(heat_pump, hems, now)
             self._alive_at = now
             self._save()
 
-    async def release(self, why: str) -> None:
-        """Give the zones back: end the own quick vetos, own off -> auto. At most RELEASE_TIMEOUT_S."""
-        owned = [(zone_id, record) for zone_id, record in self._zones.items() if record.override_c or record.off]
-        if not owned or self._gate.mode is not OperatingMode.LIVE:
-            return
+    def _usable_plan(self, now: datetime) -> tuple[Plan | None, bool]:
+        """The plan to carry out now (made in this hour, fresh), and whether none has been there for too long."""
+        plan = self._hems.plan
+        if plan is not None and hour_start(now) <= plan.created_at and now - plan.created_at <= PLAN_FRESH:
+            self._plan_ok_at = now
+            if self._plan_lost:
+                self._plan_lost = False
+                self._log.add(LogCategory.HEMS, "Zonensteuerung: wieder ein aktueller Plan.")
+            return plan, False
+        since = self._plan_ok_at or self._started_at
+        lost = now - since > PLAN_LOST
+        if lost:
+            self._problems.append(
+                f"Seit {since.astimezone(self._zone):%H:%M} Uhr kein aktueller Plan: der Planer gibt seine Zonen "
+                "zurück und sendet sonst nichts."
+            )
+            if not self._plan_lost:
+                self._plan_lost = True
+                self._log.add(
+                    LogCategory.HEMS,
+                    "Zonensteuerung: kein aktueller Plan mehr; eigene Quick-Vetos enden, ausgeschaltete Zonen gehen "
+                    "auf Auto.",
+                    problem=True,
+                )
+        return None, lost
+
+    async def release(self, why: str) -> list[str]:
+        """Give the zones back: end the own quick vetos, own off -> auto. At most RELEASE_TIMEOUT_S.
+
+        Returns the labels of the zones the executor switched off and could not set back to auto (a quick veto
+        ends by itself). Waits for a pass that is sending right now, so its command is given back too.
+        """
+        if self._gate.mode is not OperatingMode.LIVE:
+            return []
         try:
-            async with asyncio.timeout(RELEASE_TIMEOUT_S):
+            async with asyncio.timeout(RELEASE_TIMEOUT_S), self._lock:
+                self._reconcile_off()
+                owned = [
+                    (zone_id, record)
+                    for zone_id, record in self._zones.items()
+                    if record.override_c is not None or record.off
+                ]
                 for zone_id, record in owned:
                     if record.override_c is not None:
                         await self._send(
@@ -280,10 +331,28 @@ class ZoneExecutor:
                         )
                     if record.off:
                         await self._send(zone_id, record, SetZoneMode(zone_id=zone_id, mode="auto"), f"{why}: Auto")
-                        record.night_off = record.off
+                        record.night_off = record.night_off and record.off
         except TimeoutError:
             _LOGGER.warning("Giving the zones back took too long")
         self._save()
+        heat_pump = self._state.current
+        labels = {zone.id: zone.label for zone in heat_pump.zones} if heat_pump is not None else {}
+        return [labels.get(zone_id, zone_id) for zone_id, record in self._zones.items() if record.off]
+
+    def _reconcile_off(self) -> None:
+        """Zones the executor switched off that are visibly back (and settled) are no longer its own."""
+        heat_pump = self._state.current
+        for zone in heat_pump.zones if heat_pump is not None else []:
+            record = self._zones.get(zone.id)
+            if (
+                record is not None
+                and record.off
+                and zone.mode is not None
+                and zone.mode != "off"
+                and not self._gate.settling(Control.ZONE_MODE, zone.id)
+            ):
+                record.off = record.night_off = False
+                record.mode_sent = None
 
     # --- watching ---------------------------------------------------------------------------
 
@@ -312,6 +381,9 @@ class ZoneExecutor:
         own_mode = zone.mode == record.mode_sent
         if not settling and own_mode:
             record.mode_sent = None
+            if zone.mode != "off":
+                # The own way back arrived (also after an unknown outcome).
+                record.off = record.night_off = False
         if settling or seen == before:
             return
         mode, override, _ = before
@@ -367,14 +439,29 @@ class ZoneExecutor:
 
     def _rest(self, zone: Zone, record: _Zone, why: str, now: datetime) -> None:
         until = now + REST_MAX
-        upcoming = self._next_change(zone.id, self._parts(self._settings.current.hems, preview=True), now)
+        hems = self._settings.current.hems
+        upcoming = self._next_change(zone.id, self._parts(hems, preview=True), now)
         if upcoming is not None:
             until = min(until, upcoming)
+        night_end = self._night_end(zone.id, hems, now)
+        if night_end is not None:
+            # A hand change in the night window ends the night for this zone (review 1.5.0, M-6).
+            until = max(until, night_end)
         record.rest_until, record.rest_reason = until, why
         local = until.astimezone(self._zone)
         self._log.add(
             LogCategory.HEMS, f"{zone.label}: {why}. Der Planer lässt die Zone bis {local:%H:%M} Uhr in Ruhe."
         )
+
+    def _night_end(self, zone_id: str, hems: HemsSettings, now: datetime) -> datetime | None:
+        """The end of the night window when the night (on "Steuern") has this zone now, else None."""
+        if hems.effective(Function.NIGHT) is not PlannerMode.CONTROL:
+            return None
+        hour = _zone_hour(self._hems.plan, zone_id, now)
+        if hour is None or not (hour.night or hour.off):
+            return None
+        bounds = window_at(now, hems.night_start, hems.night_end, self._zone)
+        return bounds[1] if bounds is not None else None
 
     def _sent(self, command: Command, source: Source) -> None:
         """A command of the UI to a zone is a hand change (W6 too)."""
@@ -396,14 +483,24 @@ class ZoneExecutor:
     # --- quick veto (F0) ---------------------------------------------------------------------
 
     async def _quick_veto(
-        self, zone: Zone, record: _Zone, hems: HemsSettings, plan: Plan | None, now: datetime
+        self,
+        zone: Zone,
+        record: _Zone,
+        hems: HemsSettings,
+        hour: ZoneHour | None,
+        known: bool,
+        plan: Plan | None,
+        now: datetime,
     ) -> None:
         parts = self._parts(hems, preview=False)
         if not parts and record.override_c is None:
             return
+        if parts and not known:
+            # The plan for this hour is not there yet (just after the hour, after a start): hold what is set.
+            record.waiting = "wartet auf den Plan dieser Stunde"
+            return
         config = hems.zone(zone.id)
-        hour = _zone_hour(plan, zone.id, now)
-        target = shift_of(hour.parts, config, hems.step_k, parts) if hour is not None and parts else 0.0
+        target = _target(hour, config, hems.step_k, parts) if parts else 0.0
         if target == 0.0:
             if record.override_c is not None and not zone.override:
                 record.override_c, record.override_until, record.shift_k = None, None, 0.0
@@ -414,18 +511,26 @@ class ZoneExecutor:
             record.waiting = why
             return
         assert record.program_c is not None
-        celsius = _within(round(record.program_c + target, 1), zone)
+        program_c = record.program_c
+        celsius = _within(round(program_c + target, 1), zone)
         reason = _reason(plan, now)
         if record.override_c is not None and record.shift_k == target:
             if record.override_until is not None and record.override_until - now <= RENEW_BEFORE:
                 hours = self._hours(zone.id, parts, now)
-                command = SetZoneOverride(zone_id=zone.id, celsius=celsius, hours=hours)
+                command = SetZoneOverride(zone_id=zone.id, celsius=celsius, hours=hours, base_c=program_c)
                 if await self._send(zone.id, record, command, f"Quick-Veto erneuert{reason}"):
                     record.override_until = now + timedelta(hours=hours)
             return
         interval = timedelta(minutes=hems.min_interval_min)
+        # The night's minimum power steps on its own rhythm (every 20 min, night.py), not the interval (M-3).
+        night_step = hour is not None and Part.NIGHT in parts and Part.NIGHT in hour.parts
         # Up goes out at once (F2: a room lacks heat); down waits for the interval.
-        if target < record.shift_k and record.changed_at is not None and now - record.changed_at < interval:
+        if (
+            target < record.shift_k
+            and not night_step
+            and record.changed_at is not None
+            and now - record.changed_at < interval
+        ):
             record.waiting = (
                 f"Abstand: nächste Änderung ab {(record.changed_at + interval).astimezone(self._zone):%H:%M} Uhr"
             )
@@ -435,13 +540,13 @@ class ZoneExecutor:
             record.waiting = "Tagesgrenze der Befehle an myVAILLANT erreicht"
             return
         hours = self._hours(zone.id, parts, now)
-        command = SetZoneOverride(zone_id=zone.id, celsius=celsius, hours=hours)
+        command = SetZoneOverride(zone_id=zone.id, celsius=celsius, hours=hours, base_c=program_c)
         if await self._send(zone.id, record, command, f"{_signed(target)} K{reason}"):
             record.override_c, record.override_until = celsius, now + timedelta(hours=hours)
             record.shift_k, record.changed_at = target, now
 
     async def _preview_quick_veto(
-        self, zone: Zone, record: _Zone, hems: HemsSettings, plan: Plan | None, now: datetime
+        self, zone: Zone, record: _Zone, hems: HemsSettings, hour: ZoneHour | None, known: bool, now: datetime
     ) -> None:
         """What the parts on "Vorschau" would send: logged, counted, never sent."""
         parts = self._parts(hems, preview=True)
@@ -449,9 +554,10 @@ class ZoneExecutor:
         if parts == self._parts(hems, preview=False):
             record.preview = _Simulated()
             return
+        if not known:
+            return
         config = hems.zone(zone.id)
-        hour = _zone_hour(plan, zone.id, now)
-        target = shift_of(hour.parts, config, hems.step_k, parts) if hour is not None and parts else 0.0
+        target = _target(hour, config, hems.step_k, parts) if parts else 0.0
         if sim.override_until is not None and now >= sim.override_until:
             record.preview = sim = _Simulated(changed_at=sim.changed_at)
         if target == 0.0:
@@ -467,11 +573,13 @@ class ZoneExecutor:
             or self._resting(record, now)
         ):
             return
-        celsius = _within(round(record.program_c + target, 1), zone)
+        program_c = record.program_c
+        celsius = _within(round(program_c + target, 1), zone)
         if sim.override_c is not None and sim.shift_k == target:
             if sim.override_until is not None and sim.override_until - now <= RENEW_BEFORE:
                 hours = self._hours(zone.id, parts, now)
-                if await self._would(zone.id, SetZoneOverride(zone_id=zone.id, celsius=celsius, hours=hours)):
+                command = SetZoneOverride(zone_id=zone.id, celsius=celsius, hours=hours, base_c=program_c)
+                if await self._would(zone.id, command):
                     sim.override_until = now + timedelta(hours=hours)
             return
         if (
@@ -481,7 +589,8 @@ class ZoneExecutor:
         ):
             return
         hours = self._hours(zone.id, parts, now)
-        if await self._would(zone.id, SetZoneOverride(zone_id=zone.id, celsius=celsius, hours=hours)):
+        command = SetZoneOverride(zone_id=zone.id, celsius=celsius, hours=hours, base_c=program_c)
+        if await self._would(zone.id, command):
             record.preview = _Simulated(celsius, now + timedelta(hours=hours), target, now)
 
     def _blocked(self, zone: Zone, record: _Zone, now: datetime) -> str | None:
@@ -523,61 +632,88 @@ class ZoneExecutor:
             return None
         config = self._settings.current.hems.zone(zone_id)
         step = self._settings.current.hems.step_k
-        current: float | None = None
+        current: tuple[float, bool] | None = None
         for hour in plan.hours:
             entry = next((item for item in hour.zones if item.zone_id == zone_id), None)
             if entry is None or hour.start + timedelta(hours=1) <= now:
                 continue
-            shift = shift_of(entry.parts, config, step, parts)
+            # Switching off or back for the night is a change too (review 1.5.0, M-6).
+            state = (_target(entry, config, step, parts), entry.off and Part.NIGHT in parts)
             if current is None:
-                current = shift
-            elif shift != current:
+                current = state
+            elif state != current:
                 return hour.start
         return None
 
     # --- night off/auto (F3) ----------------------------------------------------------------------
 
     async def _night_mode(
-        self, zone: Zone, record: _Zone, hems: HemsSettings, plan: Plan | None, now: datetime
-    ) -> None:
-        """The zone off while the plan's hour now says so, back to auto when it no longer does."""
-        hour = _zone_hour(plan, zone.id, now)
+        self, zone: Zone, record: _Zone, hems: HemsSettings, hour: ZoneHour | None, known: bool, now: datetime
+    ) -> bool:
+        """The zone off while the plan's hour now says so, back to auto when it no longer does.
+
+        True when a mode command went out in this pass.
+        """
         wanted = hour is not None and hour.off
         stage = hems.effective(Function.NIGHT)
         control = stage is PlannerMode.CONTROL and self._can_send()
         if not control:
-            back = SetZoneMode(zone_id=zone.id, mode="auto")
             if (
                 record.night_off
-                and record.off
                 and self._can_send()
-                and not self._retrying(record, now)
-                and await self._send(zone.id, record, back, "Nacht steuert nicht")
+                and await self._night_back(zone, record, "Nacht steuert nicht", now)
             ):
-                record.night_off = False
-            if stage is not PlannerMode.OFF and wanted != record.preview_night_off:
+                return True
+            if stage is not PlannerMode.OFF and known and wanted != record.preview_night_off:
                 mode = "off" if wanted else "auto"
                 await self._would(zone.id, SetZoneMode(zone_id=zone.id, mode=mode))
                 record.preview_night_off = wanted
-            return
+            return False
         record.preview_night_off = False
+        if not known:
+            if record.night_off:
+                record.waiting = "Nacht: wartet auf den Plan dieser Stunde"
+            return False
+        # While the cloud has not shown an own command yet (it may show the old mode for a while), the zone's mode
+        # says nothing: the executor keeps the zone and decides once it settled (review 1.5.0, H-1).
+        settling = self._gate.settling(Control.ZONE_MODE, zone.id)
         if wanted and not record.night_off:
-            if self._resting(record, now) or self._retrying(record, now) or zone.mode != "auto":
-                if zone.mode not in ("auto", "off"):
-                    record.waiting = f"Nacht: {zone.label} steht auf {MODE_NAMES.get(str(zone.mode), zone.mode)}"
-                return
+            if self._resting(record, now) or self._retrying(record, now) or settling:
+                return False
+            if zone.mode == "off":
+                if record.off:
+                    # Switched off by F1 already: the night takes it over (and sets it back to auto at its end).
+                    record.night_off = True
+                return False
+            if zone.mode != "auto":
+                record.waiting = f"Nacht: {zone.label} steht auf {MODE_NAMES.get(str(zone.mode), zone.mode)}"
+                return False
             budget = self._gate.budget
             if budget is not None and not budget.allows(fallback=False):
                 record.waiting = "Tagesgrenze der Befehle an myVAILLANT erreicht"
-                return
+                return False
             if await self._send(zone.id, record, SetZoneMode(zone_id=zone.id, mode="off"), "Nachtabsenkung"):
                 record.night_off = True
+                return True
         elif not wanted and record.night_off:
-            if zone.mode == "off" and not self._retrying(record, now):
-                if await self._send(zone.id, record, SetZoneMode(zone_id=zone.id, mode="auto"), "Nacht zu Ende"):
-                    record.night_off = False
-            elif zone.mode != "off":
-                record.night_off = False
+            return await self._night_back(zone, record, "Nacht zu Ende", now)
+        return False
+
+    async def _night_back(self, zone: Zone, record: _Zone, why: str, now: datetime) -> bool:
+        """A zone off for the night back to auto. It stays the executor's until it shows a mode other than off
+        (after the cloud settled): an auto with an unknown outcome or a cloud showing an old mode for a while
+        must not leave it off without an owner (review 1.5.0, H-1). True when a command went out."""
+        if self._gate.settling(Control.ZONE_MODE, zone.id):
+            record.waiting = "Nacht: wartet, bis myVAILLANT die Betriebsart bestätigt"
+            return False
+        if zone.mode != "off":
+            # Back, or the off never arrived (an outside change is handled in _observe).
+            record.night_off = record.off = False
+            record.mode_sent = None
+            return False
+        if self._retrying(record, now):
+            return False
+        return await self._send(zone.id, record, SetZoneMode(zone_id=zone.id, mode="auto"), why)
 
     # --- floor heating off/auto (F1) ------------------------------------------------------------
 
@@ -628,23 +764,39 @@ class ZoneExecutor:
     async def _send(self, zone_id: str, record: _Zone, command: Command, why: str) -> bool:
         """Through the write gate; True when it went out (also with an unknown outcome)."""
         now = self._clock()
+        before = (record.off, record.mode_sent)
+        if isinstance(command, SetZoneMode) and command.mode == "off":
+            # Known as the executor's before the call: stopped or crashing meanwhile, the zone is still given
+            # back and named in the life sign (review 1.5.0, H-3).
+            record.off, record.mode_sent = True, "off"
+        known = True
         try:
             result = await self._gate.submit(command, expected_mode=OperatingMode.LIVE, source=Source.PLANNER)
         except WriteOutcomeUnknown:
-            sent = True
+            sent, known = True, False
         except (WriteRejected, WriteNotExecuted) as err:
+            record.off, record.mode_sent = before
             record.retry_at = now + RETRY_AFTER
             _LOGGER.info("Planner command not sent: %s", err)
             return False
         else:
             sent = result.sent
+            if not sent and result.mode is OperatingMode.LIVE and isinstance(command, SetZoneMode):
+                # Not sent because the zone already shows it (or an own command for it is on its way).
+                record.retry_at = None
+                record.mode_sent = command.mode
+                record.off = command.mode == "off"
+                return True
             if not sent:
+                record.off, record.mode_sent = before
                 record.retry_at = now + RETRY_AFTER
         if sent:
             record.retry_at = None
             if isinstance(command, SetZoneMode):
                 record.mode_sent = command.mode
-                record.off = command.mode == "off"
+                if known or command.mode == "off":
+                    # An auto whose outcome is unknown keeps the zone the executor's until it shows auto.
+                    record.off = command.mode == "off"
             if isinstance(command, EndZoneOverride):
                 record.override_c, record.override_until, record.shift_k = None, None, 0.0
                 record.changed_at = now
@@ -748,6 +900,14 @@ class ZoneExecutor:
     def automation(self) -> str:
         """The Home Assistant automation: zones the app switched off back to auto when it falls silent."""
         floor = self._hems.floor_zone()
+        # Without a life sign (Home Assistant restarted, the app missing) it is unknown which zones the app
+        # switched off: the floor zone (F1) and every zone the night may switch off (F3, review 1.5.0 N-3).
+        zones = [floor] if floor is not None else []
+        zones += [
+            config.zone_id
+            for config in self._settings.current.hems.zones
+            if config.kind is not None and config.zone_id not in zones
+        ]
         condition = (
             "{% set t = as_datetime(states('" + LIFESIGN_ENTITY + "'), none) %}\n"
             "          {{ t is none or (now() - t).total_seconds() > 900 }}"
@@ -793,19 +953,20 @@ class ZoneExecutor:
             '                entity_id: "{{ repeat.item }}"',
             "              data:",
             "                hvac_mode: auto",
-            "    # Ohne Lebenszeichen (Home Assistant neu gestartet, die App fehlt): die Zone mit Fußbodenheizung.",
+            "    # Ohne Lebenszeichen (HA neu gestartet, die App fehlt): die Zonen, die die App schalten darf.",
             "    else:",
         ]
-        if floor is not None:
+        if zones:
             lines += [
                 "      - action: climate.set_hvac_mode",
                 "        target:",
-                f"          entity_id: {floor}",
+                "          entity_id:",
+                *[f"            - {zone_id}" for zone_id in zones],
                 "        data:",
                 "          hvac_mode: auto",
             ]
         else:
-            lines += ["      # Keine Zone mit Fußbodenheizung eingestellt.", "      - stop: Keine Zone"]
+            lines += ["      # Keine Zone eingestellt.", "      - stop: Keine Zone"]
         return "\n".join(lines) + "\n"
 
     # --- saving ------------------------------------------------------------------------------------
@@ -875,6 +1036,13 @@ class ZoneExecutor:
 
 
 # --- helpers ---------------------------------------------------------------------------------
+
+
+def _target(hour: ZoneHour | None, config: ZoneConfig, step: float, parts: frozenset[Part]) -> float:
+    """The shift of the parts carried out; a zone switched off for the night (by the parts) has none."""
+    if hour is None or (hour.off and Part.NIGHT in parts):
+        return 0.0
+    return shift_of(hour.parts, config, step, parts)
 
 
 def _zone_hour(plan: Plan | None, zone_id: str, now: datetime) -> ZoneHour | None:
@@ -948,7 +1116,7 @@ def _float(value: Any) -> float | None:
     return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
 
 
-async def _despite_cancellation(work: Coroutine[Any, Any, None]) -> None:
+async def _despite_cancellation(work: Coroutine[Any, Any, object]) -> None:
     """Run work to its end even if the waiting task is cancelled again meanwhile (stopping the app)."""
     task = asyncio.create_task(work)
     while not task.done():

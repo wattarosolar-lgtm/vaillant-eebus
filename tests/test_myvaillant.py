@@ -908,7 +908,7 @@ async def test_a_planner_preview_names_the_override_and_sends_nothing(
     live: WriteGate, fake_ha: FakeHomeAssistant, log_store: LogStore
 ) -> None:
     result = await live.submit(
-        SetZoneOverride(zone_id=MV_ZONE_1, celsius=22.5, hours=2.0), source=Source.PLANNER, preview=True
+        SetZoneOverride(zone_id=MV_ZONE_1, celsius=22.5, hours=2.0, base_c=21.5), source=Source.PLANNER, preview=True
     )
 
     assert result.sent is False

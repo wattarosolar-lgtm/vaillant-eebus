@@ -10,10 +10,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
+import httpx
 import pytest
 
 from tests.fake_home_assistant import MV_HOT_WATER, MV_OUTDOOR, MV_POWER, MV_ZONE_1, MV_ZONE_2, TOKEN, FakeHomeAssistant
 from tests.support import eventually
+from vaillant_eebus.api import INGRESS_CLIENT, create_app
 from vaillant_eebus.bridge_client import Backoff, BridgeClient
 from vaillant_eebus.cloud_budget import BudgetLevel, CloudBudget
 from vaillant_eebus.energy import EnergyMeter
@@ -76,6 +78,8 @@ class Rig:
     log: LogStore
     clock: Clock
     monotonic: list[float]
+    home: HomeAssistant
+    energy: EnergyMeter
 
     def plan_night(self, off: Callable[[int], bool], zone_id: str = MV_ZONE_2, shift: float = 0.0) -> None:
         """F3: the zone switched off (or lowered) in the night window, hour by hour."""
@@ -151,6 +155,10 @@ class Rig:
 
     def later(self, minutes: float) -> None:
         self.clock.now += timedelta(minutes=minutes)
+        # The energy management plans again every 15 min: the same plan, made now (the executor takes only a
+        # plan of the hour now).
+        if self.hems.plan is not None:
+            self.hems.plan = replace(self.hems.plan, created_at=self.clock.now)
 
     async def settle(self) -> None:
         """Let the gate's follow of the sent values end (confirmed plus its settling time)."""
@@ -209,7 +217,7 @@ async def rig(
     ) as client:
         device = MyVaillantState(settings_store, available=True)
         energy = EnergyMeter(device, tmp_path)
-        HomeAssistant(settings_store, device, energy, log_store, client)
+        home = HomeAssistant(settings_store, device, energy, log_store, client)
         budget = CloudBudget(tmp_path, settings_store, log_store, clock=clock)
         gate = WriteGate(
             bridge_client,
@@ -226,7 +234,9 @@ async def rig(
         executor = ZoneExecutor(cast(HemsService, hems), gate, device, settings_store, log_store, tmp_path, clock=clock)
         tasks = [asyncio.create_task(client.run()), asyncio.create_task(gate.run())]
         await eventually(lambda: device.connection_state() is ConnectionState.CONNECTED)
-        yield Rig(fake_ha, settings_store, device, gate, budget, hems, executor, log_store, clock, monotonic)
+        yield Rig(
+            fake_ha, settings_store, device, gate, budget, hems, executor, log_store, clock, monotonic, home, energy
+        )
         for task in tasks:
             task.cancel()
         for task in tasks:
@@ -522,7 +532,8 @@ async def test_stopping_releases_and_the_automation_template_names_the_floor_zon
     assert rig.calls()[-1] == ("climate.set_hvac_mode", {"entity_id": MV_ZONE_1, "hvac_mode": "auto"})
     automation = rig.executor.automation()
     assert LIFESIGN_ENTITY in automation
-    assert f"entity_id: {MV_ZONE_1}" in automation
+    # Without a life sign: the floor zone and every zone the night may switch off (review 1.5.0, N-3).
+    assert "\n".join(["          entity_id:", f"            - {MV_ZONE_1}", f"            - {MV_ZONE_2}"]) in automation
     assert "climate.set_hvac_mode" in automation
 
 
@@ -540,13 +551,247 @@ async def test_at_the_daily_limit_only_the_way_back_goes_out(rig: Rig) -> None:
     assert rig.budget.level is BudgetLevel.FULL
     # The gate itself: the planner's way back goes out, a new quick veto or another command not.
     with pytest.raises(WriteRejected) as full:
-        await rig.gate.submit(SetZoneOverride(zone_id=MV_ZONE_2, celsius=20.0, hours=2), source=Source.PLANNER)
+        await rig.gate.submit(
+            SetZoneOverride(zone_id=MV_ZONE_2, celsius=20.0, hours=2, base_c=21.0), source=Source.PLANNER
+        )
     assert full.value.status == 429
     with pytest.raises(WriteRejected) as foreign:
         await rig.gate.submit(SetHotWaterMode(mode="off"), source=Source.PLANNER)
     assert foreign.value.status == 403
     sent = await rig.gate.submit(SetZoneMode(zone_id=MV_ZONE_1, mode="auto"), source=Source.PLANNER)
     assert sent.message.startswith("Nicht gesendet, bereits eingestellt") or sent.sent
+
+
+# --- review 1.5.0: plan, cloud echo, demo, hand change, band ------------------------------------------------
+
+
+def restarted(rig: Rig, tmp_path: Path) -> tuple[ZoneExecutor, FakeHems]:
+    """The app starts again: the executor's state from zone_control.json, no plan yet."""
+    hems = FakeHems()
+    executor = ZoneExecutor(
+        cast(HemsService, hems), rig.gate, rig.device, rig.settings, rig.log, tmp_path, clock=rig.clock
+    )
+    return executor, hems
+
+
+async def test_after_a_restart_nothing_is_sent_until_the_plan_of_the_hour_is_there(rig: Rig, tmp_path: Path) -> None:
+    # H-2: the first state came before the first plan; "no plan" was taken for "no shift, not off".
+    rig.settings_hems(night_mode=PlannerMode.CONTROL)
+    rig.plan_night(lambda _index: True)
+    await rig.executor.step()
+    await eventually(lambda: rig.zone(MV_ZONE_2).mode == "off")
+    await rig.settle()
+    rig.plan(lambda _index: -1.0, zone_id=MV_ZONE_1)
+    rig.fake.change(MV_ZONE_1, "auto", temperature=21.5)
+    await eventually(lambda: rig.zone(MV_ZONE_1).mode == "auto")
+    rig.later(1)
+    await rig.executor.step()
+    await eventually(lambda: rig.zone(MV_ZONE_1).override)
+    await rig.settle()
+    before = len(rig.calls())
+
+    again, hems = restarted(rig, tmp_path)
+    await again.step()
+
+    assert len(rig.calls()) == before
+    waiting = {zone.zone_id: zone.waiting for zone in again.status().zones}
+    assert waiting[MV_ZONE_1] == "wartet auf den Plan dieser Stunde"
+    # The plan comes and says the same: still nothing to send.
+    hems.plan = rig.hems.plan
+    await again.step()
+    assert len(rig.calls()) == before
+
+
+async def test_a_plan_from_the_hour_before_is_not_carried_out(rig: Rig) -> None:
+    # H-1: a plan made before 5:00 holds the hour 5:00 as planned (off), not as the live night decides it.
+    rig.settings_hems(night_mode=PlannerMode.CONTROL)
+    rig.plan_night(lambda index: index == 1)
+    rig.clock.now = hour_start(rig.clock.now) + timedelta(hours=1, seconds=1)
+
+    await rig.executor.step()
+
+    assert rig.calls() == []
+
+
+async def test_without_a_plan_for_half_an_hour_the_zones_are_given_back(rig: Rig) -> None:
+    rig.settings_hems(night_mode=PlannerMode.CONTROL)
+    rig.plan_night(lambda _index: True)
+    await rig.executor.step()
+    await eventually(lambda: rig.zone(MV_ZONE_2).mode == "off")
+    await rig.settle()
+
+    # Planning stops (no forecast, a fault): the plan is carried out while fresh, then held, then the zone goes
+    # back to auto.
+    rig.clock.now += timedelta(minutes=20)
+    await rig.executor.step()
+    rig.clock.now += timedelta(minutes=20)
+    await rig.executor.step()
+    assert len(rig.calls()) == 1
+    rig.clock.now += timedelta(minutes=15)
+    await rig.executor.step()
+
+    assert rig.calls()[-1] == ("climate.set_hvac_mode", {"entity_id": MV_ZONE_2, "hvac_mode": "auto"})
+    assert any("kein aktueller Plan" in problem for problem in rig.executor.status().problems)
+
+
+async def test_a_quick_reversal_during_the_cloud_echo_keeps_the_zone_and_sets_it_back(rig: Rig) -> None:
+    # H-1: the plan took the off back while the integration still showed the old mode; the executor gave the zone
+    # up without a command and it stayed off for good.
+    rig.settings_hems(night_mode=PlannerMode.CONTROL)
+    rig.fake.cloud_lag = 1.0
+    rig.plan_night(lambda _index: True)
+    await rig.executor.step()
+    await eventually(lambda: rig.zone(MV_ZONE_2).mode == "auto")
+
+    rig.plan_night(lambda _index: False)
+    await rig.executor.step()
+    assert len(rig.calls()) == 1
+    await eventually(lambda: rig.zone(MV_ZONE_2).mode == "off")
+    await rig.settle()
+    rig.later(1)
+    await rig.executor.step()
+
+    assert rig.calls()[-1] == ("climate.set_hvac_mode", {"entity_id": MV_ZONE_2, "hvac_mode": "auto"})
+    await eventually(lambda: rig.zone(MV_ZONE_2).mode == "auto")
+
+
+async def test_a_zone_left_off_by_a_failed_release_is_named(rig: Rig) -> None:
+    # H-3: the API keeps the app live then (demo would never set it back and the life sign goes on).
+    rig.settings_hems(night_mode=PlannerMode.CONTROL)
+    rig.plan_night(lambda _index: True)
+    await rig.executor.step()
+    await eventually(lambda: rig.zone(MV_ZONE_2).mode == "off")
+    await rig.settle()
+
+    # Refused (HTTP 400: certainly not done) and unknown (HTTP 500: maybe done): both leave the zone named.
+    for status in (400, 500):
+        rig.fake.service_status["climate.set_hvac_mode"] = status
+        left = await rig.executor.release("Demo-Betrieb")
+        assert left == [rig.zone(MV_ZONE_2).label]
+        await rig.settle()
+    rig.fake.service_status.clear()
+    rig.later(6)
+
+    assert await rig.executor.release("Demo-Betrieb") == []
+    assert rig.calls()[-1] == ("climate.set_hvac_mode", {"entity_id": MV_ZONE_2, "hvac_mode": "auto"})
+
+
+async def test_a_hand_change_in_the_night_window_ends_the_night_for_the_zone(rig: Rig) -> None:
+    # M-6: the rest ended after 3 h and the executor switched the zone off again, against the hand change.
+    start = (rig.clock.now - timedelta(minutes=15)).time()
+    end = (rig.clock.now + timedelta(hours=4, minutes=45)).time()
+    rig.settings_hems(night_mode=PlannerMode.CONTROL, night_start=start, night_end=end)
+    rig.plan_night(lambda index: index < 5)
+    await rig.executor.step()
+    await eventually(lambda: rig.zone(MV_ZONE_2).mode == "off")
+    await rig.settle()
+    rig.later(1)
+    await rig.executor.step()
+
+    rig.fake.change(MV_ZONE_2, "auto", temperature=21.0)
+    await eventually(lambda: rig.zone(MV_ZONE_2).mode == "auto")
+    rig.later(1)
+    await rig.executor.step()
+    state = next(zone for zone in rig.executor.status().zones if zone.zone_id == MV_ZONE_2)
+    assert state.rest_until is not None and state.rest_until >= rig.clock.now + timedelta(hours=4)
+
+    rig.later(3 * 60 + 10)
+    await rig.executor.step()
+    assert [body.get("hvac_mode") for _service, body in rig.calls()] == ["off"]
+
+
+async def test_the_night_takes_over_a_floor_zone_f1_switched_off(rig: Rig) -> None:
+    # N-1: off by F1 when the night wanted it off; the night's way back then did not reach it.
+    rig.settings_hems(night_mode=PlannerMode.CONTROL)
+    rig.hems.would = "auto"
+    await rig.executor.step()
+    rig.hems.would = "off"
+    rig.later(6)
+    await rig.executor.step()
+    await eventually(lambda: rig.zone(MV_ZONE_1).mode == "off")
+    await rig.settle()
+
+    rig.plan_night(lambda _index: True, zone_id=MV_ZONE_1)
+    rig.later(1)
+    await rig.executor.step()
+    assert next(zone for zone in rig.executor.status().zones if zone.zone_id == MV_ZONE_1).night_off
+
+    # A room of zone 1 reached its loss: back to auto, although F1 would keep it off.
+    rig.plan_night(lambda _index: False, zone_id=MV_ZONE_1)
+    rig.later(1)
+    await rig.executor.step()
+    assert rig.calls()[-1] == ("climate.set_hvac_mode", {"entity_id": MV_ZONE_1, "hvac_mode": "auto"})
+
+
+async def test_switching_off_for_the_night_sends_no_quick_veto_command_in_the_same_pass(rig: Rig) -> None:
+    # N-9: after the off, the quick veto part still saw the zone in auto and ended its quick veto as well.
+    rig.settings_hems(night_mode=PlannerMode.CONTROL)
+    rig.plan(lambda _index: -1.0)
+    await rig.executor.step()
+    await eventually(lambda: rig.zone(MV_ZONE_2).override)
+    await rig.settle()
+
+    rig.plan_night(lambda _index: True)
+    rig.later(1)
+    await rig.executor.step()
+
+    assert [service for service, _body in rig.calls()] == ["mypyllant.set_quick_veto", "climate.set_hvac_mode"]
+
+
+async def test_the_gate_holds_the_planner_in_the_band_and_to_four_hours(rig: Rig) -> None:
+    # M-8: the band was enforced only in the planner.
+    def planner(celsius: float, hours: float, base: float | None) -> SetZoneOverride:
+        return SetZoneOverride(zone_id=MV_ZONE_2, celsius=celsius, hours=hours, base_c=base)
+
+    for command, status in (
+        (planner(23.5, 2, 21.0), 422),
+        (planner(18.5, 2, 21.0), 422),
+        (planner(20.0, 6, 21.0), 422),
+        (planner(20.0, 2, None), 409),
+        (planner(19.0, 2, 20.0), 409),
+    ):
+        with pytest.raises(WriteRejected) as refused:
+            await rig.gate.submit(command, source=Source.PLANNER)
+        assert refused.value.status == status
+    assert rig.calls() == []
+    # The user's own quick veto is not the planner's: any value within the device's limits, up to 12 h.
+    await rig.gate.submit(SetZoneOverride(zone_id=MV_ZONE_2, celsius=24.0, hours=12), source=Source.UI)
+    assert len(rig.calls()) == 1
+
+
+async def test_demo_is_refused_while_a_zone_the_planner_switched_off_stays_off(
+    rig: Rig, pairing: PairingService
+) -> None:
+    # H-3: in demo nothing is sent any more and the life sign goes on - the zone would stay off.
+    rig.settings_hems(night_mode=PlannerMode.CONTROL)
+    rig.plan_night(lambda _index: True)
+    await rig.executor.step()
+    await eventually(lambda: rig.zone(MV_ZONE_2).mode == "off")
+    await rig.settle()
+    api = create_app(
+        pairing,
+        rig.device,
+        rig.gate,
+        rig.log,
+        rig.energy,
+        rig.home,
+        static_dir=None,
+        trusted_clients=frozenset({INGRESS_CLIENT}),
+        executor=rig.executor,
+    )
+    transport = httpx.ASGITransport(app=api, client=(INGRESS_CLIENT, 1))
+    async with httpx.AsyncClient(transport=transport, base_url="http://x") as http:
+        rig.fake.service_status["climate.set_hvac_mode"] = 400
+        refused = await http.post("/api/mode", json={"mode": "demo"})
+        rig.fake.service_status.clear()
+        rig.later(6)
+        demo = await http.post("/api/mode", json={"mode": "demo"})
+
+    assert refused.status_code == 409
+    assert "bleibt Live" in refused.json()["detail"]
+    assert demo.status_code == 200
+    assert rig.gate.mode is OperatingMode.DEMO
+    assert rig.calls()[-1] == ("climate.set_hvac_mode", {"entity_id": MV_ZONE_2, "hvac_mode": "auto"})
 
 
 # --- the cloud budget ------------------------------------------------------------------------------

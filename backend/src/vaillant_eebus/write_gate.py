@@ -130,6 +130,8 @@ class SetZoneOverride:
     zone_id: str
     celsius: float
     hours: float
+    # The planner: the zone's program value it shifts from; the gate holds the shift within the zone's band.
+    base_c: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,6 +327,8 @@ class WriteGate:
         self._unresolved: dict[_Key, _Pending] = {}
         self._last_values: dict[_Key, _Observed] = {}
         self._device_reachable = False
+        # The time program's value per zone as last seen (auto, no override, no setback, nothing sent pending).
+        self._programs: dict[str, float] = {}
 
     @property
     def mode(self) -> OperatingMode:
@@ -422,7 +426,8 @@ class WriteGate:
                 if self._link is not None:
                     self._link.check(command, heat_pump)
                 if source is Source.PLANNER:
-                    _check_planner(command, self.connection)
+                    self._remember_programs(heat_pump)
+                    _check_planner(command, self.connection, self._settings.current, self._programs)
                     budget = self._budget
                     if not preview and budget is not None and not budget.allows(fallback=returns_control(command)):
                         raise WriteRejected(
@@ -610,10 +615,22 @@ class WriteGate:
             del self._pending[key]
             self._state.republish()
 
+    def _remember_programs(self, heat_pump: HeatPumpState) -> None:
+        for zone in heat_pump.zones:
+            if (
+                zone.mode == "auto"
+                and not zone.override
+                and not zone.setback
+                and zone.setpoint is not None
+                and (Control.ZONE_SETPOINT, zone.id) not in self._pending
+            ):
+                self._programs[zone.id] = zone.setpoint.value
+
     def _observe(self, heat_pump: HeatPumpState | None) -> None:
         self._device_reachable = heat_pump is not None and heat_pump.available and heat_pump.connected
         if heat_pump is None or not self._device_reachable:
             return
+        self._remember_programs(heat_pump)
         changed = False
         for key, observed in _device_values(heat_pump).items():
             pending = self._pending.get(key)
@@ -887,11 +904,39 @@ def returns_control(command: Command) -> bool:
     return isinstance(command, EndZoneOverride) or (isinstance(command, SetZoneMode) and command.mode == "auto")
 
 
-def _check_planner(command: Command, connection: Connection) -> None:
+# A quick veto of the planner lasts 1 to 4 hours (plan 1.5.0, question 3).
+PLANNER_OVERRIDE_HOURS = (1.0, 4.0)
+# Rounding of the planner's value (0.1 K) and of the cloud.
+BAND_SLACK_K = 0.05
+MINUS = "\u2212"
+
+
+def _check_planner(command: Command, connection: Connection, settings: Settings, programs: dict[str, float]) -> None:
+    """What the planner may send, enforced here and not only in the planner (plan 1.5.0, F0 and section 4)."""
     if connection is not Connection.MYVAILLANT:
         raise WriteRejected(409, "Der Planer steuert die Zonen nur mit der Anbindung myVAILLANT.")
     match command:
-        case SetZoneOverride() | EndZoneOverride():
+        case SetZoneOverride(zone_id=zone_id, celsius=celsius, hours=hours, base_c=base_c):
+            if not PLANNER_OVERRIDE_HOURS[0] <= hours <= PLANNER_OVERRIDE_HOURS[1]:
+                raise WriteRejected(422, "Ein Quick-Veto des Planers dauert 1 bis 4 Stunden.")
+            if base_c is None:
+                raise WriteRejected(409, "Der Planer sendet ein Quick-Veto nur mit dem Programmwert der Zone.")
+            program = programs.get(zone_id)
+            if program is not None and abs(base_c - program) > BAND_SLACK_K:
+                raise WriteRejected(
+                    409,
+                    f"Der Programmwert des Planers ({base_c:.1f} °C) passt nicht zum Zeitprogramm der Zone "
+                    f"({program:.1f} °C).",
+                )
+            zone = settings.hems.zone(zone_id)
+            if not -zone.down_k - BAND_SLACK_K <= celsius - base_c <= zone.up_k + BAND_SLACK_K:
+                raise WriteRejected(
+                    422,
+                    f"Verschiebung {celsius - base_c:+.1f} K außerhalb des Bands der Zone "
+                    f"({MINUS}{zone.down_k:g} … +{zone.up_k:g} K).",
+                )
+            return
+        case EndZoneOverride():
             return
         case SetZoneMode(mode=mode) if mode in PLANNER_ZONE_MODES:
             return
