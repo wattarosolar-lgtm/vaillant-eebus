@@ -64,6 +64,15 @@ Alles startet auf Vorschau.
   - Heizkurven-Entität und „Voreinstellung am Maximum“ werden jetzt gespeichert; ein 0–10-Uhr-Fenster aus den
     Einstellungen bleibt; „Steuern“ braucht eine Bestätigung; eine ausgeschaltete Zone hat in der Raumregelung keine
     nutzbare Wärme.
+- **Aus der Nachprüfung** (`nachpruefung-1.5.0.md`):
+  - Eine von der App ausgeschaltete Zone bleibt in ihrer Hand, solange myVAILLANT noch den alten Wert zeigt – auch beim
+    Wechsel auf Demo, beim Stoppen und Neustart der App und wenn „Zone 1 Aus/Auto“ von „Steuern“ weggeht. Vorher
+    konnte die Zone in diesen Momenten dauerhaft aus bleiben.
+  - Vor dem Demo-Betrieb sendet die Zonensteuerung nichts mehr, bis er gilt (sie setzte sonst ein eben beendetes
+    Quick-Veto neu, während die Raumregelung ihre Thermostate zurückgab).
+  - Bleibt eine Zone aus (z. B. myVAILLANT lehnt ab), lassen sich Demo-Betrieb und Wechsel der Anbindung nach einer
+    zweiten Frage trotzdem einstellen. Das Lebenszeichen der Zonensteuerung ruht dann, damit die Automation „Zonen auf
+    Auto, wenn die App schweigt“ die Zone zurückstellt.
 
 ## 1.4.4
 

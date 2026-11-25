@@ -457,13 +457,18 @@ In der Vorschau zählt die App, wie viele Befehle es gewesen wären.
 
 **Zurückgeben:** Geht das Energiemanagement oder eine Funktion von „Steuern“ weg, wechselt die App in den
 Demo-Betrieb oder stoppt sie, beendet sie nur ihre eigenen Quick-Vetos und setzt nur die Zonen, die sie selbst
-ausgeschaltet hat, zurück auf Auto. Lässt sich eine solche Zone vor dem Demo-Betrieb nicht auf Auto stellen
-(Cloud-Fehler), bleibt die App live und meldet es; bitte erneut versuchen oder die Zone in myVAILLANT auf Auto
-stellen. Stürzt die App ab, endet ein Quick-Veto von selbst (höchstens 4 h). Für eine ausgeschaltete Zone gibt es die
-Automation **„Zonen auf Auto, wenn die App schweigt“** (Karte Zonensteuerung → Vorlage anzeigen → kopieren; in Home
-Assistant unter Automationen → Automation erstellen → ⋮ → „In YAML bearbeiten“ einfügen): Kommt 15 Minuten kein
-Lebenszeichen, setzt sie die Zonen, die die App ausgeschaltet hat, auf Auto – nach einem Neustart von Home Assistant
-ohne App alle Zonen, die die App schalten darf. Wer die Vorlage vor dieser Version angelegt hat, ersetzt sie.
+ausgeschaltet hat, zurück auf Auto. Eine solche Zone bleibt in der Hand der App, solange myVAILLANT noch den alten
+Wert zeigt (etwa eine Minute nach jedem Schaltbefehl). Steht sie vor dem Demo-Betrieb (oder dem Wechsel der
+Anbindung) noch nicht wieder auf Auto – gerade erst geschaltet oder von myVAILLANT abgelehnt –, bleibt die App live und
+meldet es; bitte in einer Minute erneut versuchen oder die Zone in myVAILLANT auf Auto stellen. Nach einer zweiten
+Frage („Trotzdem umstellen“) geht es trotzdem: Die Zone bleibt dann aus, und das Lebenszeichen der Zonensteuerung ruht,
+bis sie wieder an ist – so stellt die Automation unten sie nach etwa 15 Minuten zurück, sofern Home Assistant die Zone
+schalten kann (sonst am Regler). Stürzt die App ab, endet ein Quick-Veto von selbst (höchstens 4 h). Für eine
+ausgeschaltete Zone gibt es die Automation **„Zonen auf Auto, wenn die App schweigt“** (Karte Zonensteuerung →
+Vorlage anzeigen → kopieren; in Home Assistant unter Automationen → Automation erstellen → ⋮ → „In YAML bearbeiten“
+einfügen): Kommt 15 Minuten kein Lebenszeichen, setzt sie die Zonen, die die App ausgeschaltet hat, auf Auto – nach
+einem Neustart von Home Assistant ohne App alle Zonen, die die App schalten darf. Wer die Vorlage vor dieser Version
+angelegt hat, ersetzt sie.
 
 Der Planer sendet ein Quick-Veto nur innerhalb des Bands der Zone um den Wert des Zeitprogramms und für 1 bis 4
 Stunden; das prüft auch die Schreibsperre.
