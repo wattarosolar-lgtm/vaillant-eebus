@@ -43,7 +43,16 @@
     error = null;
     saved = false;
     try {
-      const next = await saveConnection(to, entities);
+      let next: ConnectionStatus;
+      try {
+        next = await saveConnection(to, entities);
+      } catch (err) {
+        // A zone the planner switched off is still off: switching only after a second, explicit question.
+        if (!(err instanceof ApiError) || !err.force || !window.confirm(`${err.message}\n\nTrotzdem umstellen?`)) {
+          throw err;
+        }
+        next = await saveConnection(to, entities, true);
+      }
       onConnection(next);
       if (next.restarting) {
         onRestart(to);

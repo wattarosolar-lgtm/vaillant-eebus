@@ -255,13 +255,17 @@ class Link(Protocol):
 
 
 class WriteRejected(Exception):
-    """The gate refused a command; nothing was sent."""
+    """The gate refused a command; nothing was sent.
 
-    def __init__(self, status: int, message: str, *, retry_after: float | None = None) -> None:
+    force: the user may do it anyway with an explicit second confirmation (the answer says so).
+    """
+
+    def __init__(self, status: int, message: str, *, retry_after: float | None = None, force: bool = False) -> None:
         super().__init__(message)
         self.status = status
         self.message = message
         self.retry_after = retry_after
+        self.force = force
 
 
 @dataclass(frozen=True, slots=True)

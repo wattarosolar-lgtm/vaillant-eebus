@@ -21,7 +21,11 @@ into commands through the write gate, the only way to the heat pump:
 - fallback: stage off/preview, demo, stopping the app -> only its own quick
   vetos are ended and only the zones it switched off go back to auto. A quick
   veto ends by itself (at most 4 h); a zone left off is caught by the Home
-  Assistant automation of the life sign (automation()).
+  Assistant automation of the life sign (automation()). Before demo mode the
+  passes are held until it applies; a zone still off when demo mode is forced
+  lets the life sign rest, so that the automation sets it back. A zone stays
+  the executor's while an own mode command may still be on its way (the cloud
+  shows the old mode for a while).
 
 Nothing is sent in demo mode, without the connection myVAILLANT, with the zone
 or its program value unknown, or while the heat pump is not reachable.
@@ -94,6 +98,12 @@ ACTIONS_KEPT = 30
 PLAN_FRESH = timedelta(minutes=30)
 # Without a usable plan this long the executor gives its zones back (planning fails, no forecast ...).
 PLAN_LOST = timedelta(minutes=30)
+# An own mode command the zone does not show yet counts as on its way at least this long: the cloud may show the
+# old mode for a while (longer than the gate follows a command), and after a restart the gate knows nothing of it
+# (review 1.5.0, H-4).
+MODE_SETTLE = timedelta(minutes=3)
+# While the zones are handed back before demo mode no pass sends; at the latest after this the hold ends anyway.
+HOLD_MAX = timedelta(minutes=10)
 
 # Which function's stage decides about a part of the shift. Defrost and store (block operation, 1.6.0) are not
 # carried out yet.
@@ -105,6 +115,7 @@ PART_FUNCTION = {
 }
 
 MODE_NAMES = {"off": "Aus", "auto": "Auto", "on": "Ein"}
+WAITING_MODE = "wartet, bis myVAILLANT die Betriebsart bestätigt"
 NBSP = "\u00a0"
 MINUS = "\u2212"
 
@@ -167,8 +178,10 @@ class _Zone:
     shift_k: float = 0.0
     changed_at: datetime | None = None
     off: bool = False
-    # The mode the executor sent last and when the zone last went to auto.
+    # The mode the executor sent last (until the zone shows it) and when it went out; when the zone last went to
+    # auto.
     mode_sent: str | None = None
+    mode_at: datetime | None = None
     auto_at: datetime | None = None
     rest_until: datetime | None = None
     rest_reason: str | None = None
@@ -217,6 +230,8 @@ class ZoneExecutor:
         # When a usable plan was last there; and whether the zones were given back for want of one.
         self._plan_ok_at: datetime | None = None
         self._plan_lost = False
+        # Set by release(hold=True) before demo mode: passes only watch until the mode switched (review 1.5.0, M-12).
+        self._held_at: datetime | None = None
         self._wake = asyncio.Event()
         self._lock = asyncio.Lock()
         self._load()
@@ -251,9 +266,10 @@ class ZoneExecutor:
             now = self._clock()
             heat_pump = self._state.current
             self._problems = []
+            held = self._holding(now)
             if heat_pump is None or not heat_pump.available or not heat_pump.connected:
                 self._problems.append("Die Wärmepumpe ist nicht erreichbar; der Planer sendet nichts.")
-                self._alive_at = now
+                self._live(now)
                 return
             hems = self._settings.current.hems
             if self._wants_control(hems) and not self._can_send():
@@ -265,6 +281,14 @@ class ZoneExecutor:
                     self._problems.append("Im Demo-Betrieb sendet der Planer nichts; er zeigt, was er senden würde.")
             for zone in heat_pump.zones:
                 self._observe(self._zones.setdefault(zone.id, _Zone()), zone, heat_pump, now)
+            if held:
+                # The zones were handed back for demo mode: nothing is sent until it applies (review 1.5.0, M-12).
+                self._problems.append(
+                    "Die Zonen sind zurückgegeben; bis der Demo-Betrieb gilt, sendet der Planer nichts."
+                )
+                self._live(now)
+                self._save()
+                return
             plan, lost = self._usable_plan(now)
             for zone in heat_pump.zones:
                 record = self._zones[zone.id]
@@ -279,8 +303,55 @@ class ZoneExecutor:
                     await self._quick_veto(zone, record, hems, hour, known, plan, now)
                 await self._preview_quick_veto(zone, record, hems, hour, known, now)
             await self._zone1(heat_pump, hems, now)
-            self._alive_at = now
+            self._live(now)
             self._save()
+
+    def _holding(self, now: datetime) -> bool:
+        """A hold of release(hold=True) lasts until demo mode applies (or resume(), at the latest HOLD_MAX)."""
+        if self._held_at is not None and (self._gate.mode is not OperatingMode.LIVE or now - self._held_at > HOLD_MAX):
+            self._held_at = None
+        return self._held_at is not None
+
+    def _live(self, now: datetime) -> None:
+        """Renew the life sign - not while zones the executor switched off are still off and it can no longer send
+        (demo mode, not myVAILLANT): then the Home Assistant automation of the life sign sets them back to auto
+        (review 1.5.0, M-13)."""
+        left = self._left_off()
+        if left:
+            names = ", ".join(left)
+            self._problems.append(
+                f"Von der App ausgeschaltet und noch aus: {names}. Im Demo-Betrieb (oder ohne myVAILLANT) stellt die "
+                "App sie nicht zurück; das Lebenszeichen ruht, damit die Automation „Zonen auf Auto, wenn die App "
+                "schweigt“ sie auf Auto stellt."
+            )
+            return
+        self._alive_at = now
+
+    def _left_off(self) -> list[str]:
+        """The zones the executor switched off while it cannot send (their labels)."""
+        if self._can_send():
+            return []
+        return [self._label(zone_id) for zone_id, record in self._zones.items() if record.off]
+
+    def _label(self, zone_id: str) -> str:
+        zone = self._zone_now(zone_id)
+        return zone.label if zone is not None else zone_id
+
+    def _zone_now(self, zone_id: str) -> Zone | None:
+        heat_pump = self._state.current
+        return next((zone for zone in heat_pump.zones if zone.id == zone_id), None) if heat_pump is not None else None
+
+    def _mode_unsure(self, zone_id: str, record: _Zone, now: datetime) -> bool:
+        """An own mode command may still be on its way: the gate follows it, or it went out less than MODE_SETTLE ago
+        and the zone does not show it yet (the cloud may show the old mode for a while; after a restart the gate
+        knows nothing). Until then the zone's mode says nothing about whether it is still the executor's (review
+        1.5.0, H-4)."""
+        if self._gate.settling(Control.ZONE_MODE, zone_id):
+            return True
+        if record.mode_sent is None or record.mode_at is None or now - record.mode_at >= MODE_SETTLE:
+            return False
+        zone = self._zone_now(zone_id)
+        return zone is None or zone.mode != record.mode_sent
 
     def _usable_plan(self, now: datetime) -> tuple[Plan | None, bool]:
         """The plan to carry out now (made in this hour, fresh), and whether none has been there for too long."""
@@ -308,17 +379,21 @@ class ZoneExecutor:
                 )
         return None, lost
 
-    async def release(self, why: str) -> list[str]:
+    async def release(self, why: str, *, hold: bool = False) -> list[str]:
         """Give the zones back: end the own quick vetos, own off -> auto. At most RELEASE_TIMEOUT_S.
 
-        Returns the labels of the zones the executor switched off and could not set back to auto (a quick veto
-        ends by itself). Waits for a pass that is sending right now, so its command is given back too.
+        Returns the labels of the zones the executor switched off and that are not back to auto yet: refused, or an
+        own mode command still on its way (a quick veto ends by itself). Waits for a pass that is sending right now,
+        so its command is given back too. hold: from now on no pass sends until demo mode applies or resume() is
+        called - the room control hands its thermostats back meanwhile (review 1.5.0, M-12).
         """
         if self._gate.mode is not OperatingMode.LIVE:
             return []
+        if hold:
+            self._held_at = self._clock()
         try:
             async with asyncio.timeout(RELEASE_TIMEOUT_S), self._lock:
-                self._reconcile_off()
+                self._reconcile_off(self._clock())
                 owned = [
                     (zone_id, record)
                     for zone_id, record in self._zones.items()
@@ -335,12 +410,17 @@ class ZoneExecutor:
         except TimeoutError:
             _LOGGER.warning("Giving the zones back took too long")
         self._save()
-        heat_pump = self._state.current
-        labels = {zone.id: zone.label for zone in heat_pump.zones} if heat_pump is not None else {}
-        return [labels.get(zone_id, zone_id) for zone_id, record in self._zones.items() if record.off]
+        return [self._label(zone_id) for zone_id, record in self._zones.items() if record.off]
 
-    def _reconcile_off(self) -> None:
-        """Zones the executor switched off that are visibly back (and settled) are no longer its own."""
+    def resume(self) -> None:
+        """End the hold of release(hold=True): demo mode did not come (refused or failed)."""
+        if self._held_at is not None:
+            self._held_at = None
+            self.wake()
+
+    def _reconcile_off(self, now: datetime) -> None:
+        """Zones the executor switched off that are visibly back (no own mode command on its way) are no longer its
+        own."""
         heat_pump = self._state.current
         for zone in heat_pump.zones if heat_pump is not None else []:
             record = self._zones.get(zone.id)
@@ -349,7 +429,7 @@ class ZoneExecutor:
                 and record.off
                 and zone.mode is not None
                 and zone.mode != "off"
-                and not self._gate.settling(Control.ZONE_MODE, zone.id)
+                and not self._mode_unsure(zone.id, record, now)
             ):
                 record.off = record.night_off = False
                 record.mode_sent = None
@@ -371,10 +451,11 @@ class ZoneExecutor:
         if zone.mode == "auto" and (before is None or before[0] != "auto"):
             record.auto_at = now
         if before is None:
-            # The first state after a start: what was owned and is gone is no longer owned.
+            # The first state after a start: what was owned and is gone is no longer owned - unless an own mode
+            # command may still be on its way and the cloud shows the old mode meanwhile (review 1.5.0, H-4).
             if record.override_c is not None and not zone.override:
                 record.override_c, record.override_until, record.shift_k = None, None, 0.0
-            if record.off and zone.mode != "off":
+            if record.off and zone.mode != "off" and not self._mode_unsure(zone.id, record, now):
                 record.off = record.night_off = False
             return
         # A mode the executor (or the UI) sent and the zone now shows is its own, also after the settling.
@@ -661,7 +742,7 @@ class ZoneExecutor:
             if (
                 record.night_off
                 and self._can_send()
-                and await self._night_back(zone, record, "Nacht steuert nicht", now)
+                and await self._back_to_auto(zone, record, "Nacht steuert nicht", now)
             ):
                 return True
             if stage is not PlannerMode.OFF and known and wanted != record.preview_night_off:
@@ -696,15 +777,16 @@ class ZoneExecutor:
                 record.night_off = True
                 return True
         elif not wanted and record.night_off:
-            return await self._night_back(zone, record, "Nacht zu Ende", now)
+            return await self._back_to_auto(zone, record, "Nacht zu Ende", now)
         return False
 
-    async def _night_back(self, zone: Zone, record: _Zone, why: str, now: datetime) -> bool:
-        """A zone off for the night back to auto. It stays the executor's until it shows a mode other than off
-        (after the cloud settled): an auto with an unknown outcome or a cloud showing an old mode for a while
-        must not leave it off without an owner (review 1.5.0, H-1). True when a command went out."""
-        if self._gate.settling(Control.ZONE_MODE, zone.id):
-            record.waiting = "Nacht: wartet, bis myVAILLANT die Betriebsart bestätigt"
+    async def _back_to_auto(self, zone: Zone, record: _Zone, why: str, now: datetime) -> bool:
+        """A zone the executor switched off (night or F1) back to auto. It stays the executor's until it shows a
+        mode other than off with no own mode command on its way: an auto with an unknown outcome or a cloud
+        showing an old mode for a while must not leave it off without an owner (review 1.5.0, H-1 and H-4). True
+        when a command went out."""
+        if self._mode_unsure(zone.id, record, now):
+            record.waiting = WAITING_MODE
             return False
         if zone.mode != "off":
             # Back, or the off never arrived (an outside change is handled in _observe).
@@ -730,8 +812,9 @@ class ZoneExecutor:
         control = stage is PlannerMode.CONTROL and self._can_send() and not self._zone1_halted
         would = self._hems.zone1_would()
         if not control:
-            if record.off and self._can_send() and not self._retrying(record, now):
-                await self._send(zone.id, record, SetZoneMode(zone_id=zone.id, mode="auto"), "F1 steuert nicht mehr")
+            if record.off and self._can_send():
+                # The same way back as the night: not while its own off may still be on its way (review 1.5.0, H-4).
+                await self._back_to_auto(zone, record, "F1 steuert nicht mehr", now)
             if stage is not PlannerMode.OFF and would is not None and would != record.preview_mode:
                 if record.preview_mode is not None and self._gate.budget is not None:
                     self._gate.budget.count_would()
@@ -762,38 +845,47 @@ class ZoneExecutor:
     # --- sending -------------------------------------------------------------------------------
 
     async def _send(self, zone_id: str, record: _Zone, command: Command, why: str) -> bool:
-        """Through the write gate; True when it went out (also with an unknown outcome)."""
+        """Through the write gate; True when it went out (also with an unknown outcome) or the zone shows it."""
         now = self._clock()
-        before = (record.off, record.mode_sent)
+        before = (record.off, record.mode_sent, record.mode_at)
+        # Decided before the own off is marked below: was an own mode command still on its way?
+        unsure = isinstance(command, SetZoneMode) and self._mode_unsure(zone_id, record, now)
         if isinstance(command, SetZoneMode) and command.mode == "off":
             # Known as the executor's before the call: stopped or crashing meanwhile, the zone is still given
             # back and named in the life sign (review 1.5.0, H-3).
-            record.off, record.mode_sent = True, "off"
+            record.off, record.mode_sent, record.mode_at = True, "off", now
         known = True
         try:
             result = await self._gate.submit(command, expected_mode=OperatingMode.LIVE, source=Source.PLANNER)
         except WriteOutcomeUnknown:
             sent, known = True, False
         except (WriteRejected, WriteNotExecuted) as err:
-            record.off, record.mode_sent = before
+            record.off, record.mode_sent, record.mode_at = before
             record.retry_at = now + RETRY_AFTER
             _LOGGER.info("Planner command not sent: %s", err)
             return False
         else:
             sent = result.sent
             if not sent and result.mode is OperatingMode.LIVE and isinstance(command, SetZoneMode):
-                # Not sent because the zone already shows it (or an own command for it is on its way).
+                record.off, record.mode_sent, record.mode_at = before
+                if unsure:
+                    # "Already set" - but the zone may show an old mode while an own command is on its way (or
+                    # the gate compares with that command): nothing is given up before it settled (review 1.5.0,
+                    # H-4).
+                    record.waiting = WAITING_MODE
+                    return False
+                # Not sent because the zone already shows it.
                 record.retry_at = None
                 record.mode_sent = command.mode
                 record.off = command.mode == "off"
                 return True
             if not sent:
-                record.off, record.mode_sent = before
+                record.off, record.mode_sent, record.mode_at = before
                 record.retry_at = now + RETRY_AFTER
         if sent:
             record.retry_at = None
             if isinstance(command, SetZoneMode):
-                record.mode_sent = command.mode
+                record.mode_sent, record.mode_at = command.mode, now
                 if known or command.mode == "off":
                     # An auto whose outcome is unknown keeps the zone the executor's until it shows auto.
                     record.off = command.mode == "off"
@@ -981,6 +1073,8 @@ class ZoneExecutor:
                     "changed_at": _iso(record.changed_at),
                     "off": record.off,
                     "night_off": record.night_off,
+                    "mode_sent": record.mode_sent,
+                    "mode_at": _iso(record.mode_at),
                     "rest_until": _iso(record.rest_until),
                     "rest_reason": record.rest_reason,
                     "program_c": record.program_c,
@@ -1014,7 +1108,13 @@ class ZoneExecutor:
         if not isinstance(raw, dict):
             return
         try:
+            now = self._clock()
             for zone_id, item in (raw.get("zones") or {}).items():
+                # An own mode command from just before the stop may still be on its way (review 1.5.0, H-4); an
+                # older one says nothing any more.
+                mode_at = _time(item.get("mode_at"))
+                sent = item.get("mode_sent")
+                recent = mode_at is not None and now - mode_at < MODE_SETTLE and sent in ("off", "auto")
                 self._zones[str(zone_id)] = _Zone(
                     override_c=_float(item.get("override_c")),
                     override_until=_time(item.get("override_until")),
@@ -1022,6 +1122,8 @@ class ZoneExecutor:
                     changed_at=_time(item.get("changed_at")),
                     off=bool(item.get("off")),
                     night_off=bool(item.get("night_off")),
+                    mode_sent=str(sent) if recent else None,
+                    mode_at=mode_at if recent else None,
                     rest_until=_time(item.get("rest_until")),
                     rest_reason=item.get("rest_reason") if isinstance(item.get("rest_reason"), str) else None,
                     program_c=_float(item.get("program_c")),

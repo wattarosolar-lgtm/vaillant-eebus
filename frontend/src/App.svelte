@@ -55,7 +55,15 @@
     modeBusy = true;
     modeError = null;
     try {
-      await setOperatingMode(mode, confirm);
+      try {
+        await setOperatingMode(mode, confirm);
+      } catch (err) {
+        // A zone the planner switched off is still off: demo only after a second, explicit question.
+        if (!(err instanceof ApiError) || !err.force || !window.confirm(`${err.message}\n\nTrotzdem auf Demo umstellen?`)) {
+          throw err;
+        }
+        await setOperatingMode(mode, confirm, true);
+      }
       confirmingLive = false;
     } catch (err) {
       modeError = err instanceof ApiError ? err.message : 'Der Modus konnte nicht umgeschaltet werden.';

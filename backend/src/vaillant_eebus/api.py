@@ -160,6 +160,8 @@ class ModeRequest(BaseModel):
     mode: OperatingMode
     # Switching to live needs the user's explicit confirmation.
     confirm: bool = False
+    # Demo mode although a zone the planner switched off stays off (a second, explicit confirmation).
+    force: bool = False
 
 
 class WriteRequest(BaseModel):
@@ -225,6 +227,8 @@ class MyVaillantModel(BaseModel):
 class ConnectionRequest(BaseModel):
     connection: Connection
     myvaillant: MyVaillantModel = MyVaillantModel()
+    # Switch although a zone the planner switched off stays off (a second, explicit confirmation).
+    force: bool = False
 
 
 class RoomModel(BaseModel):
@@ -608,22 +612,46 @@ def create_app(
             rooms=list(view.rooms), zones=list(view.zones), control=rooms.status() if rooms is not None else None
         )
 
-    async def to_demo() -> None:
+    async def to_demo(*, force: bool = False) -> None:
         """Before demo mode: the zones and thermostats are handed back while still live.
 
-        A zone the planner switched off and could not set back to auto keeps the app live: in demo mode nothing
-        is sent any more and the life sign goes on, so it would stay off (review 1.5.0, H-3).
+        The caller switches to demo mode right after this returns, without waiting in between; until then the
+        executor sends nothing from its hand-back on, also while the room control hands its thermostats back
+        (review 1.5.0, M-12). A zone the planner switched off that is not back to auto keeps the app live: in demo
+        mode nothing is sent any more (H-3). The user may force it with a second confirmation; then the executor's
+        life sign rests, so that the Home Assistant automation sets the zone back (M-13).
         """
-        if executor is not None and gate.mode is OperatingMode.LIVE:
-            left = await executor.release("Demo-Betrieb")
-            if left:
+        if gate.mode is not OperatingMode.LIVE:
+            return
+        if executor is None:
+            if rooms is not None:
+                await rooms.before_demo()
+            return
+        try:
+            left = await executor.release("Demo-Betrieb", hold=True)
+            names = ", ".join(left)
+            if left and not force:
                 raise WriteRejected(
                     409,
-                    f"{', '.join(left)} ließ sich nicht wieder auf Auto stellen; der Betrieb bleibt Live. Bitte "
-                    "erneut versuchen oder die Zone in myVAILLANT auf Auto stellen.",
+                    f"Noch aus: {names}. Die App konnte die Zone nicht wieder auf Auto stellen (der Befehl ist noch "
+                    "unterwegs oder wurde abgelehnt); der Betrieb bleibt Live. Bitte in einer Minute erneut versuchen "
+                    "oder die Zone in myVAILLANT auf Auto stellen. Wer trotzdem umstellt: Die Zone bleibt aus, bis die "
+                    "Automation „Zonen auf Auto, wenn die App schweigt“ (nach etwa 15 min) oder der Regler sie "
+                    "zurückstellt.",
+                    force=True,
                 )
-        if rooms is not None and gate.mode is OperatingMode.LIVE:
-            await rooms.before_demo()
+            if left:
+                log.add(
+                    LogCategory.HEMS,
+                    f"Trotzdem umgestellt, noch aus: {names}. Das Lebenszeichen der Zonensteuerung ruht, damit die "
+                    "Automation „Zonen auf Auto, wenn die App schweigt“ die Zone zurückstellt.",
+                    problem=True,
+                )
+            if rooms is not None:
+                await rooms.before_demo()
+        except BaseException:
+            executor.resume()
+            raise
 
     async def api_state(heat_pump: HeatPumpState | None) -> ApiState:
         electricity = energy.today()
@@ -690,7 +718,7 @@ def create_app(
         if request.connection is not gate.connection:
             if gate.mode is OperatingMode.LIVE:
                 # The new way is checked in demo mode first; live needs a new confirmation.
-                await to_demo()
+                await to_demo(force=request.force)
                 gate.set_mode(OperatingMode.DEMO, confirm=False)
             # The zones have other IDs on the new way: the rooms take theirs along.
             current = state.current
@@ -742,8 +770,12 @@ def create_app(
     @app.post("/api/mode")
     async def set_mode(request: ModeRequest) -> ModeStatus:
         if request.mode is OperatingMode.DEMO:
-            await to_demo()
-        return ModeStatus(mode=gate.set_mode(request.mode, confirm=request.confirm))
+            await to_demo(force=request.force)
+        mode = gate.set_mode(request.mode, confirm=request.confirm)
+        if mode is OperatingMode.LIVE and executor is not None:
+            # A hold of an earlier hand-back ends with live mode at the latest.
+            executor.resume()
+        return ModeStatus(mode=mode)
 
     @app.post("/api/zones/{zone_id}/setpoint")
     async def set_zone_setpoint(zone_id: ZoneId, request: SetpointRequest) -> WriteResult:
@@ -1119,7 +1151,10 @@ def create_app(
     async def write_rejected(_request: Request, exc: Exception) -> JSONResponse:
         assert isinstance(exc, WriteRejected)
         headers = {"Retry-After": str(math.ceil(exc.retry_after))} if exc.retry_after is not None else None
-        return JSONResponse({"detail": exc.message}, status_code=exc.status, headers=headers)
+        body: dict[str, str | bool] = {"detail": exc.message}
+        if exc.force:
+            body["force"] = True
+        return JSONResponse(body, status_code=exc.status, headers=headers)
 
     @app.exception_handler(HomeAssistantUnavailable)
     async def home_assistant_unavailable(_request: Request, exc: Exception) -> JSONResponse:

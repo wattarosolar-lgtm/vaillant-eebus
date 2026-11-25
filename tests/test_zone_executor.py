@@ -29,6 +29,7 @@ from vaillant_eebus.home_assistant import HomeAssistant
 from vaillant_eebus.log_store import LogCategory, LogStore
 from vaillant_eebus.myvaillant import MyVaillantLink, MyVaillantState
 from vaillant_eebus.pairing import ConnectionState, PairingService
+from vaillant_eebus.rooms.service import RoomControl
 from vaillant_eebus.settings import Connection, MyVaillantEntities, OperatingMode, SettingsStore
 from vaillant_eebus.state import Zone
 from vaillant_eebus.write_gate import SetHotWaterMode, SetZoneMode, SetZoneOverride, Source, WriteGate, WriteRejected
@@ -792,6 +793,242 @@ async def test_demo_is_refused_while_a_zone_the_planner_switched_off_stays_off(
     assert demo.status_code == 200
     assert rig.gate.mode is OperatingMode.DEMO
     assert rig.calls()[-1] == ("climate.set_hvac_mode", {"entity_id": MV_ZONE_2, "hvac_mode": "auto"})
+
+
+# --- re-review 1.5.0: the cloud echo, the way to demo mode -----------------------------------------------------
+
+
+def modes(rig: Rig, zone_id: str) -> list[str]:
+    return [
+        str(body.get("hvac_mode"))
+        for service, body in rig.calls()
+        if service == "climate.set_hvac_mode" and body.get("entity_id") == zone_id
+    ]
+
+
+def zone_state(rig: Rig, zone_id: str) -> Any:
+    return next(zone for zone in rig.executor.status().zones if zone.zone_id == zone_id)
+
+
+def api_for(rig: Rig, pairing: PairingService, rooms: Any = None) -> httpx.AsyncClient:
+    api = create_app(
+        pairing,
+        rig.device,
+        rig.gate,
+        rig.log,
+        rig.energy,
+        rig.home,
+        static_dir=None,
+        trusted_clients=frozenset({INGRESS_CLIENT}),
+        executor=rig.executor,
+        rooms=cast(RoomControl, rooms),
+    )
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=api, client=(INGRESS_CLIENT, 1)), base_url="http://x")
+
+
+async def f1_off_in_the_echo(rig: Rig) -> None:
+    """F1 switches zone 1 off; then the integration shows the cloud's old "auto" for a while (field 1.2.0, #7)."""
+    rig.fake.cloud_lag = 1.5
+    rig.hems.would = "off"
+    await rig.executor.step()
+    rig.later(6)
+    await rig.executor.step()
+    assert modes(rig, MV_ZONE_1) == ["off"]
+    await eventually(lambda: rig.zone(MV_ZONE_1).mode == "auto")
+
+
+async def test_a_release_in_the_cloud_echo_keeps_the_own_off_zone_and_names_it(rig: Rig) -> None:
+    # H-4: the gate answered "already set" (it saw the old auto), that counted as done - demo followed, and the off
+    # arrived afterwards and stayed.
+    await f1_off_in_the_echo(rig)
+
+    left = await rig.executor.release("Demo-Betrieb")
+
+    assert left == [rig.zone(MV_ZONE_1).label]
+    assert modes(rig, MV_ZONE_1) == ["off"]
+    assert zone_state(rig, MV_ZONE_1).off
+    # Once the off arrived and settled, the way back goes out.
+    await eventually(lambda: rig.zone(MV_ZONE_1).mode == "off")
+    await rig.settle()
+    rig.later(1)
+    assert await rig.executor.release("Demo-Betrieb") == []
+    assert modes(rig, MV_ZONE_1) == ["off", "auto"]
+
+
+async def test_f1_leaving_control_in_the_cloud_echo_sets_zone1_back_once_the_off_arrived(rig: Rig) -> None:
+    # H-4: F1's way back gave the zone up on "already set"; the off arriving then looked like the user's automation.
+    await f1_off_in_the_echo(rig)
+
+    rig.settings_hems(zone1_mode=PlannerMode.PREVIEW)
+    await rig.executor.step()
+    assert modes(rig, MV_ZONE_1) == ["off"]
+    assert zone_state(rig, MV_ZONE_1).off
+
+    await eventually(lambda: rig.zone(MV_ZONE_1).mode == "off")
+    await rig.settle()
+    rig.later(1)
+    await rig.executor.step()
+    assert modes(rig, MV_ZONE_1) == ["off", "auto"]
+
+
+async def test_a_pending_auto_with_an_unknown_outcome_is_not_taken_for_given_back(rig: Rig) -> None:
+    # H-4: an auto on its way (unknown outcome) made the gate answer "already set" for the second one.
+    rig.settings_hems(night_mode=PlannerMode.CONTROL)
+    rig.plan_night(lambda _index: True)
+    await rig.executor.step()
+    await eventually(lambda: rig.zone(MV_ZONE_2).mode == "off")
+    await rig.settle()
+    rig.fake.service_status["climate.set_hvac_mode"] = 500
+    rig.plan_night(lambda _index: False)
+    rig.later(1)
+    await rig.executor.step()
+    assert modes(rig, MV_ZONE_2) == ["off", "auto"]
+
+    left = await rig.executor.release("Demo-Betrieb")
+
+    assert left == [rig.zone(MV_ZONE_2).label]
+    assert zone_state(rig, MV_ZONE_2).off
+
+
+async def test_a_restart_in_the_cloud_echo_keeps_the_night_zone_and_sets_it_back(rig: Rig, tmp_path: Path) -> None:
+    # H-4: the first state after the start showed the old auto; the zone was given up and the arriving off looked
+    # like a hand change - after the window nobody set it back.
+    rig.settings_hems(night_mode=PlannerMode.CONTROL)
+    rig.fake.cloud_lag = 1.5
+    rig.plan_night(lambda index: index == 0)
+    await rig.executor.step()
+    await eventually(lambda: rig.zone(MV_ZONE_2).mode == "auto")
+
+    # A new gate knows nothing of the command; the plan is not there yet.
+    rig.gate._pending.clear()
+    again, hems = restarted(rig, tmp_path)
+    await again.step()
+    await eventually(lambda: rig.zone(MV_ZONE_2).mode == "off")
+    rig.later(1)
+    await again.step()
+    assert next(zone for zone in again.status().zones if zone.zone_id == MV_ZONE_2).night_off
+
+    rig.clock.now += timedelta(hours=1)
+    assert rig.hems.plan is not None
+    hems.plan = replace(rig.hems.plan, created_at=rig.clock.now)
+    await again.step()
+    assert modes(rig, MV_ZONE_2) == ["off", "auto"]
+
+
+class SlowRooms:
+    """The room control hands its thermostats back (calls to Home Assistant); meanwhile the executor runs on."""
+
+    def __init__(self, meanwhile: Callable[[], Any]) -> None:
+        self.meanwhile = meanwhile
+
+    async def before_demo(self) -> None:
+        await self.meanwhile()
+
+
+async def test_the_executor_sends_nothing_between_handing_back_and_demo_mode(rig: Rig, pairing: PairingService) -> None:
+    # M-12: the pass woken by the hand-back's state set the night's quick veto again while the room control still
+    # handed its thermostats back; it then ran on in demo mode.
+    rig.settings_hems(night_mode=PlannerMode.CONTROL, flow_mode=PlannerMode.PREVIEW)
+    rig.plan_night(lambda _index: False, shift=-1.0)
+    await rig.executor.step()
+    await eventually(lambda: rig.zone(MV_ZONE_2).override)
+    await rig.settle()
+
+    async def executor_pass() -> None:
+        await eventually(lambda: not rig.zone(MV_ZONE_2).override)
+        await rig.executor.step()
+
+    async with api_for(rig, pairing, SlowRooms(executor_pass)) as http:
+        demo = await http.post("/api/mode", json={"mode": "demo"})
+
+    assert demo.status_code == 200
+    assert rig.gate.mode is OperatingMode.DEMO
+    assert [service for service, _body in rig.calls()] == ["mypyllant.set_quick_veto", "mypyllant.cancel_quick_veto"]
+    rig.later(30)
+    await rig.executor.step()
+    assert len(rig.calls()) == 2 and not rig.zone(MV_ZONE_2).override
+
+
+async def test_a_refused_demo_mode_ends_the_hold(rig: Rig, pairing: PairingService) -> None:
+    rig.settings_hems(night_mode=PlannerMode.CONTROL)
+    rig.plan_night(lambda _index: True)
+    await rig.executor.step()
+    await eventually(lambda: rig.zone(MV_ZONE_2).mode == "off")
+    await rig.settle()
+    rig.fake.service_status["climate.set_hvac_mode"] = 400
+
+    async with api_for(rig, pairing) as http:
+        refused = await http.post("/api/mode", json={"mode": "demo"})
+
+    assert refused.status_code == 409
+    rig.fake.service_status.clear()
+    rig.plan_night(lambda _index: False)
+    rig.later(6)
+    await rig.executor.step()
+    # Still live, the executor acts again: the night is over, the zone goes back to auto.
+    assert modes(rig, MV_ZONE_2)[-1] == "auto"
+
+
+async def test_demo_can_be_forced_and_the_life_sign_rests_while_the_zone_stays_off(
+    rig: Rig, pairing: PairingService
+) -> None:
+    # M-13: as long as myVAILLANT refused the auto, demo mode and a new connection were refused for good.
+    rig.settings_hems(night_mode=PlannerMode.CONTROL)
+    rig.plan_night(lambda _index: True)
+    await rig.executor.step()
+    await eventually(lambda: rig.zone(MV_ZONE_2).mode == "off")
+    await rig.settle()
+    rig.fake.service_status["climate.set_hvac_mode"] = 400
+    rig.later(6)
+
+    async with api_for(rig, pairing) as http:
+        refused = await http.post("/api/mode", json={"mode": "demo"})
+        await rig.settle()
+        rig.later(6)
+        forced = await http.post("/api/mode", json={"mode": "demo", "force": True})
+
+    assert refused.status_code == 409 and refused.json()["force"] is True
+    assert forced.status_code == 200 and rig.gate.mode is OperatingMode.DEMO
+    assert any("Trotzdem umgestellt" in message for message in await messages(rig.log, LogCategory.HEMS))
+    # The life sign rests while the zone stays off, so that the Home Assistant automation sets it back.
+    alive = rig.executor.status().lifesign_at
+    rig.later(5)
+    await rig.executor.step()
+    status = rig.executor.status()
+    assert status.lifesign_at == alive
+    assert any("Lebenszeichen ruht" in problem for problem in status.problems)
+    assert rig.executor.sensors()[0].attributes["ausgeschaltet"] == [MV_ZONE_2]
+
+    # The automation (or the user) sets it to auto: no longer the executor's, the life sign goes on.
+    rig.fake.service_status.clear()
+    rig.fake.change(MV_ZONE_2, "auto", temperature=21.0)
+    await eventually(lambda: rig.zone(MV_ZONE_2).mode == "auto")
+    rig.later(1)
+    await rig.executor.step()
+    assert rig.executor.status().lifesign_at == rig.clock.now
+    assert not zone_state(rig, MV_ZONE_2).off
+
+
+async def test_a_new_connection_can_be_forced_while_a_zone_stays_off(rig: Rig, pairing: PairingService) -> None:
+    rig.settings_hems(night_mode=PlannerMode.CONTROL)
+    rig.plan_night(lambda _index: True)
+    await rig.executor.step()
+    await eventually(lambda: rig.zone(MV_ZONE_2).mode == "off")
+    await rig.settle()
+    rig.fake.service_status["climate.set_hvac_mode"] = 400
+    entities = {"zones": [MV_ZONE_1, MV_ZONE_2], "hot_water": MV_HOT_WATER, "outdoor_temperature": MV_OUTDOOR}
+    entities["power"] = MV_POWER
+
+    async with api_for(rig, pairing) as http:
+        refused = await http.put("/api/connection", json={"connection": "eebus", "myvaillant": entities})
+        await rig.settle()
+        rig.later(6)
+        forced = await http.put("/api/connection", json={"connection": "eebus", "myvaillant": entities, "force": True})
+
+    assert refused.status_code == 409 and refused.json()["force"] is True
+    assert forced.status_code == 200
+    assert rig.gate.mode is OperatingMode.DEMO
+    assert rig.settings.current.connection is Connection.EEBUS
 
 
 # --- the cloud budget ------------------------------------------------------------------------------

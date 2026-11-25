@@ -31,10 +31,13 @@ import type {
 
 export class ApiError extends Error {
   readonly status: number;
+  /** The app allows it anyway after a second, explicit confirmation (send again with force). */
+  readonly force: boolean;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, force = false) {
     super(message);
     this.status = status;
+    this.force = force;
   }
 }
 
@@ -44,7 +47,7 @@ async function errorFrom(response: Response): Promise<ApiError> {
   try {
     const body: unknown = await response.json();
     if (body && typeof body === 'object' && 'detail' in body && typeof body.detail === 'string') {
-      return new ApiError(response.status, body.detail);
+      return new ApiError(response.status, body.detail, 'force' in body && body.force === true);
     }
   } catch {
     // Not a JSON error body; fall through to the generic message.
@@ -69,12 +72,17 @@ export async function getConnection(): Promise<ConnectionStatus> {
   return (await send('api/connection')).json() as Promise<ConnectionStatus>;
 }
 
-/** Saves the connection and the myVAILLANT entities; a new connection restarts the app (restarting). */
-export async function saveConnection(connection: Connection, myvaillant: MyVaillantEntities): Promise<ConnectionStatus> {
+/** Saves the connection and the myVAILLANT entities; a new connection restarts the app (restarting). force: the
+ * user agreed in a second question that a zone the planner switched off stays off. */
+export async function saveConnection(
+  connection: Connection,
+  myvaillant: MyVaillantEntities,
+  force = false,
+): Promise<ConnectionStatus> {
   const response = await send('api/connection', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ connection, myvaillant }),
+    body: JSON.stringify({ connection, myvaillant, force }),
   });
   return response.json() as Promise<ConnectionStatus>;
 }
@@ -101,9 +109,14 @@ export async function registerGateway(ski: string): Promise<PairingStatus> {
   return post<PairingStatus>('api/pairing/register', { ski });
 }
 
-/** Live needs confirm: true; the backend refuses it otherwise. */
-export async function setOperatingMode(mode: OperatingMode, confirm: boolean): Promise<{ mode: OperatingMode }> {
-  return post<{ mode: OperatingMode }>('api/mode', { mode, confirm });
+/** Live needs confirm: true; the backend refuses it otherwise. force: demo although a zone the planner switched off
+ * stays off (asked a second time). */
+export async function setOperatingMode(
+  mode: OperatingMode,
+  confirm: boolean,
+  force = false,
+): Promise<{ mode: OperatingMode }> {
+  return post<{ mode: OperatingMode }>('api/mode', { mode, confirm, force });
 }
 
 function zonePath(zoneId: string, what: 'setpoint' | 'mode' | 'override' | 'override/end'): string {
