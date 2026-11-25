@@ -73,6 +73,15 @@ Alles startet auf Vorschau.
   - Bleibt eine Zone aus (z. B. myVAILLANT lehnt ab), lassen sich Demo-Betrieb und Wechsel der Anbindung nach einer
     zweiten Frage trotzdem einstellen. Das Lebenszeichen der Zonensteuerung ruht dann, damit die Automation „Zonen auf
     Auto, wenn die App schweigt“ die Zone zurückstellt.
+  - Um 10:00 beginnt das Aufwärmen gleich bei 0 (bis zur nächsten Probe galt sonst noch die Absenkung des Vorlaufs
+    vom Vorabend); die Nacht übernimmt eine tiefere Verschiebung des Vorlaufs nur, wenn der auf „Steuern“ steht.
+  - Gibt die Nacht die Zone mit Fußbodenheizung vor dem Ende zurück (ein Raum am erlaubten Verlust), schaltet „Zone 1
+    Aus/Auto“ sie bis zum Ende des Fensters nicht wieder aus.
+  - Meldet sich der Puffer nicht, senkt die Minimalleistung nicht weiter (vorher blind bis ans Band).
+  - Antwortet myVAILLANT wiederholt nicht, wartet die App vor jedem neuen Versuch länger (5 bis 30 min); eine Rückgabe
+    direkt nach einem eigenen Befehl wartet die paar Sekunden ab, statt abgelehnt zu werden.
+  - „Kein Plan“ zählt ab dem neuesten Plan (40 min): War die Wärmepumpe länger nicht erreichbar, gab die App ihre Zonen
+    sonst kurz nach der vollen Stunde zurück und schaltete sie Sekunden später wieder.
 
 ## 1.4.4
 

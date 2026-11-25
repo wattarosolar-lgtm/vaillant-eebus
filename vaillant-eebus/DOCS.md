@@ -283,7 +283,9 @@ kommt später neu auf dieser Grundlage.
   weiter nur, was sie tun würden – und ändern auch an den anderen Funktionen nichts. Wirksam ist je Funktion die
   kleinere der beiden Stufen. „Steuern“ fragt vorher nach. Im Demo-Betrieb und ohne die Anbindung myVAILLANT wird
   nichts gesendet. Gesendet wird nur, was der Plan der laufenden Stunde sagt: Kurz nach jeder vollen Stunde und nach
-  einem Neustart wartet die App, bis er da ist; fehlt er länger als 30 Minuten, gibt sie ihre Zonen zurück.
+  einem Neustart wartet die App, bis er da ist; ist der neueste Plan älter als 40 Minuten (das Planen klappt nicht),
+  gibt sie ihre Zonen zurück. Bleibt eine Antwort von myVAILLANT wiederholt aus, wartet sie vor jedem neuen Versuch
+  länger (5 bis 30 Minuten).
 
 **Was die App beobachtet und lernt:**
 
@@ -429,15 +431,17 @@ Steuern):
     des Fensters, früher, wenn ein Raum der Zone seinen erlaubten Verlust (Vorgabe 0,5 K, je Raum einstellbar) bis auf
     0,1 K erreicht, ein Raum 65 % Luftfeuchte erreicht oder der Frostschutz beginnt – dann Minimalleistung bis zum Ende.
     Je Nacht wird höchstens einmal abgeschaltet; liegt ein Raum schon zu Beginn am erlaubten Verlust, bleibt es bei
-    der Minimalleistung.
+    der Minimalleistung. Kommt die Zone mit Fußbodenheizung so früher zurück, schaltet „Zone 1 Aus/Auto“ sie bis zum
+    Ende des Fensters nicht wieder aus.
   - **3 °C und darunter:** **Minimalleistung**, ohne dass die Wärmepumpe abschaltet. Die Heizkörper-Zone beginnt mit
-    der gemerkten Verschiebung (zuerst −1 K; stand der Vorlauf schon tiefer, dort) und geht alle 20 Minuten um 0,5 K
-    tiefer, bis der Puffer über den Vorlauf-Soll steigt (Wärmepumpe am Minimum); dann einen Schritt zurück und halten.
-    Bleibt die Wärmepumpe trotzdem stehen, 1 K höher. Ohne Puffer- und Vorlauf-Soll-Sensor bleibt es beim Start. Die
-    Zone mit Fußbodenheizung bekommt −1 K, solange der Frostschutz sie an hält. Die App merkt sich je Außentemperatur,
-    wo das Minimum lag (oder 0,5 K über einem Stopp), und beginnt in der nächsten solchen Nacht dort.
-  - Aufgeheizt wird ab dem Ende des Fensters (kein Vorheizen); der Vorlauf (F2) hält derweil bei 0 – nur wenn die
-    Nachtabsenkung auf „Steuern“ steht. Keine Absenkung in einer Zone mit einem Raum ab 65 % Luftfeuchte (wieder ab
+    der gemerkten Verschiebung (zuerst −1 K; stand der Vorlauf auf „Steuern“ schon tiefer, dort) und geht alle 20
+    Minuten um 0,5 K tiefer, bis der Puffer über den Vorlauf-Soll steigt (Wärmepumpe am Minimum); dann einen Schritt
+    zurück und halten. Bleibt die Wärmepumpe trotzdem stehen, 1 K höher. Ohne Puffer- und Vorlauf-Soll-Sensor bleibt es
+    beim Start; meldet sich der Puffer gerade nicht, geht es nicht weiter tiefer. Die Zone mit Fußbodenheizung bekommt
+    −1 K, solange der Frostschutz sie an hält. Die App merkt sich je Außentemperatur, wo das Minimum lag (oder 0,5 K
+    über einem Stopp), und beginnt in der nächsten solchen Nacht dort.
+  - Aufgeheizt wird ab dem Ende des Fensters (kein Vorheizen); der Vorlauf (F2) beginnt dann bei 0 und hält derweil –
+    nur wenn die Nachtabsenkung auf „Steuern“ steht. Keine Absenkung in einer Zone mit einem Raum ab 65 % Luftfeuchte (wieder ab
     unter 62 %) oder mit vorgemerktem oder laufendem Testlauf. Die Raumthermostate behalten ihr Soll; eine
     ausgeschaltete Zone gilt in der Raumregelung als „keine nutzbare Wärme“ (nichts unterversorgt, nichts gelernt).
   - Schaltet jemand eine Zone im Nachtfenster von Hand, ist die Nacht für diese Zone vorbei.
