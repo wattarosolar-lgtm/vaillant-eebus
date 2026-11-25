@@ -144,6 +144,8 @@ BOTTLENECK_EVERY = timedelta(hours=1)
 REHEAT_HOLD = timedelta(hours=3)
 # F3: the minimum power steps down only with a power reported within this.
 POWER_STALE = timedelta(minutes=10)
+# F3: ... and only with a buffer sample within this (three samples); without it the minimum cannot be seen.
+BUFFER_STALE = timedelta(minutes=15)
 FLOW_RECENT = timedelta(hours=4)
 FLOW_ROOM_VALUES = ("temperature", "valve", "setpoint", "window", "testing")
 ZONE1_CHECK_AFTER = timedelta(minutes=2)
@@ -1347,10 +1349,12 @@ class HemsService:
                 flow = self._flows.get(zone.zone_id)
                 if (
                     settings.hems.effective(Function.NIGHT) is PlannerMode.CONTROL
+                    and settings.hems.effective(Function.FLOW) is PlannerMode.CONTROL
                     and flow is not None
                     and flow.offset_k < start
                 ):
-                    # F2 had the zone lower already: the night does not raise it (review 1.5.0, M-2).
+                    # F2 had the zone lower already: the night does not raise it (review 1.5.0, M-2) - only when F2
+                    # really sent it; on "Vorschau" the zone ran at 0 (re-review, N-11).
                     start = max(flow.offset_k, -zone.down_k)
                 state.shift_k, state.stepped_at = start, now
             self._night_log(
@@ -1489,9 +1493,14 @@ class HemsService:
         )
         busy = None
         seen = self.cycles.last_seen
+        buffer_at = max((moment for moment, _ in recent["buffer"]), default=None)
         if seen is None or now - seen > POWER_STALE:
             # Without a fresh power a stop would go unseen: no further step down.
             busy = "Leistung der Wärmepumpe meldet sich nicht"
+        elif hems.buffer_entity is not None and (buffer_at is None or now - buffer_at > BUFFER_STALE):
+            # The buffer chosen but without values (sensor gone): the minimum cannot be seen, so no step down blind
+            # to the band; the steps go on once it reports again (re-review 1.5.0, N-14).
+            busy = "Puffer meldet sich nicht"
         elif any(abs(now - at) <= timedelta(minutes=15) for at in defrosts):
             busy = "Abtauung"
         elif hot_water(recent["dhw"], now):
@@ -1795,7 +1804,7 @@ class HemsService:
         rates = learn_rates(self.cycles.runs, self.cycles.defrosts, now)
         risks = {item.start: item for item in risk(weather, rates)}
         frost = frozenset(frost_hours(weather, self._frost))
-        zones = self._zone_inputs(heat_pump)
+        zones = self._zone_inputs(heat_pump, now)
         rooms = [
             RoomInput(
                 entity_id=room.entity_id,
@@ -1831,21 +1840,34 @@ class HemsService:
             # Without the zones (heat pump not connected yet) the plan is incomplete: not logged.
             self._log_changes(now)
 
-    def _zone_inputs(self, heat_pump: HeatPumpState | None) -> list[ZoneInput]:
+    def _zone_inputs(self, heat_pump: HeatPumpState | None, now: datetime) -> list[ZoneInput]:
         hems = self._settings.current.hems
+        over = window_at(now, hems.night_start, hems.night_end, self._zone) is None
         result = []
         for zone in heat_pump.zones if heat_pump is not None else []:
             config = hems.zone(zone.id)
             flow = self._flows.get(zone.id)
             night = self._nights.get(zone.id)
+            offset = flow.offset_k if flow is not None else 0.0
+            if (
+                over
+                and offset < 0
+                and night is not None
+                and night.active
+                and night.blocked is None
+                and hems.effective(Function.NIGHT) is PlannerMode.CONTROL
+            ):
+                # The window is over, but the next sample ends the night only then (_end_night): F2 starts from 0
+                # already, as it will then (re-review 1.5.0, N-10).
+                offset = 0.0
             result.append(
                 ZoneInput(
                     zone_id=zone.id,
                     label=zone.label,
                     config=config,
                     base_c=zone.setpoint.value if zone.setpoint is not None and not zone.override else None,
-                    flow_offset_k=flow.offset_k if flow is not None else 0.0,
-                    flow_reason=flow.reason if flow is not None and flow.offset_k else None,
+                    flow_offset_k=offset,
+                    flow_reason=flow.reason if flow is not None and offset else None,
                     flow_line=self._models.flow_lines.get(zone.id),
                     night_active=night is not None and night.active,
                     night_shift_k=night.shift_k if night is not None else 0.0,

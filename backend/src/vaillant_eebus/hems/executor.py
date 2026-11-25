@@ -68,6 +68,7 @@ from vaillant_eebus.write_gate import (
     WriteNotExecuted,
     WriteOutcomeUnknown,
     WriteRejected,
+    WriteResult,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -90,14 +91,22 @@ ZONE1_OFF_GAP = timedelta(minutes=5)
 AUTOMATION_SWITCHES = 2
 # After a refused or failed command the same zone waits this long.
 RETRY_AFTER = timedelta(minutes=5)
+# Commands of a zone without an answer again and again (unknown outcome): each next attempt waits twice as long,
+# from RETRY_AFTER up to this (re-review 1.5.0, N-13).
+UNKNOWN_WAIT_MAX = timedelta(minutes=30)
 # Stopping: at most this long for ending the quick vetos and setting zones back to auto.
 RELEASE_TIMEOUT_S = 15.0
+# Giving back right after an own command: the gate's few seconds between two commands of a zone are waited for once
+# (re-review 1.5.0, N-15).
+RATE_WAIT_MAX_S = 6.0
 ACTIONS_KEPT = 30
 # The plan counts only when it was made in the hour now and is at most this old (made every 15 min): a plan from
 # before the hour holds that hour as planned, not as the live night control decides it (review 1.5.0, H-1/H-2).
 PLAN_FRESH = timedelta(minutes=30)
-# Without a usable plan this long the executor gives its zones back (planning fails, no forecast ...).
-PLAN_LOST = timedelta(minutes=30)
+# When the newest plan is older than this (none since the start), the executor gives its zones back (planning fails,
+# no forecast ...). Measured at the plan, not at the last pass: after the heat pump was out of reach, the first pass
+# of an hour waits for its plan (re-review 1.5.0, N-16). Between two quarters: one failed planning is no loss.
+PLAN_LOST = timedelta(minutes=40)
 # An own mode command the zone does not show yet counts as on its way at least this long: the cloud may show the
 # old mode for a while (longer than the gate follows a command), and after a restart the gate knows nothing of it
 # (review 1.5.0, H-4).
@@ -186,7 +195,12 @@ class _Zone:
     rest_until: datetime | None = None
     rest_reason: str | None = None
     retry_at: datetime | None = None
+    # Commands in a row without an answer (unknown outcome).
+    unknown: int = 0
     waiting: str | None = None
+    # The night gave the zone back before the window's end (a room at its loss, humidity, frost): F1 does not
+    # switch it off again before this (re-review 1.5.0, N-12).
+    night_on_until: datetime | None = None
     # The time program's value (the setpoint in auto without a quick veto).
     program_c: float | None = None
     # The last state seen: mode, quick veto running, its value.
@@ -227,8 +241,7 @@ class ZoneExecutor:
         self._automation: tuple[date, int] | None = None
         self._alive_at: datetime | None = None
         self._started_at = clock()
-        # When a usable plan was last there; and whether the zones were given back for want of one.
-        self._plan_ok_at: datetime | None = None
+        # Whether the zones were given back for want of a plan.
         self._plan_lost = False
         # Set by release(hold=True) before demo mode: passes only watch until the mode switched (review 1.5.0, M-12).
         self._held_at: datetime | None = None
@@ -354,17 +367,18 @@ class ZoneExecutor:
         return zone is None or zone.mode != record.mode_sent
 
     def _usable_plan(self, now: datetime) -> tuple[Plan | None, bool]:
-        """The plan to carry out now (made in this hour, fresh), and whether none has been there for too long."""
+        """The plan to carry out now (made in this hour, fresh), and whether planning has stalled: the newest plan is
+        older than PLAN_LOST, or there was none for that long since the start."""
         plan = self._hems.plan
         if plan is not None and hour_start(now) <= plan.created_at and now - plan.created_at <= PLAN_FRESH:
-            self._plan_ok_at = now
             if self._plan_lost:
                 self._plan_lost = False
                 self._log.add(LogCategory.HEMS, "Zonensteuerung: wieder ein aktueller Plan.")
             return plan, False
-        since = self._plan_ok_at or self._started_at
+        since = plan.created_at if plan is not None else self._started_at
         lost = now - since > PLAN_LOST
-        if lost:
+        if lost and self._wants_control(self._settings.current.hems):
+            # Only worth a word while something is on "Steuern" (switched off, the energy management makes no plan).
             self._problems.append(
                 f"Seit {since.astimezone(self._zone):%H:%M} Uhr kein aktueller Plan: der Planer gibt seine Zonen "
                 "zurück und sendet sonst nichts."
@@ -401,11 +415,11 @@ class ZoneExecutor:
                 ]
                 for zone_id, record in owned:
                     if record.override_c is not None:
-                        await self._send(
-                            zone_id, record, EndZoneOverride(zone_id=zone_id), f"{why}: Quick-Veto beendet"
-                        )
+                        end = EndZoneOverride(zone_id=zone_id)
+                        await self._send(zone_id, record, end, f"{why}: Quick-Veto beendet", patient=True)
                     if record.off:
-                        await self._send(zone_id, record, SetZoneMode(zone_id=zone_id, mode="auto"), f"{why}: Auto")
+                        auto = SetZoneMode(zone_id=zone_id, mode="auto")
+                        await self._send(zone_id, record, auto, f"{why}: Auto", patient=True)
                         record.night_off = record.night_off and record.off
         except TimeoutError:
             _LOGGER.warning("Giving the zones back took too long")
@@ -462,6 +476,9 @@ class ZoneExecutor:
         own_mode = zone.mode == record.mode_sent
         if not settling and own_mode:
             record.mode_sent = None
+            if record.unknown:
+                # The zone shows what was sent: an answer after all, no more waiting for the next attempt.
+                record.unknown, record.retry_at = 0, None
             if zone.mode != "off":
                 # The own way back arrived (also after an unknown outcome).
                 record.off = record.night_off = False
@@ -777,6 +794,11 @@ class ZoneExecutor:
                 record.night_off = True
                 return True
         elif not wanted and record.night_off:
+            bounds = window_at(now, hems.night_start, hems.night_end, self._zone)
+            if bounds is not None:
+                # Given back before the window's end (a room at its loss, humidity, frost): the zone needs heat, so
+                # F1 does not switch it off again before the end (the night has priority; re-review 1.5.0, N-12).
+                record.night_on_until = bounds[1]
             return await self._back_to_auto(zone, record, "Nacht zu Ende", now)
         return False
 
@@ -794,6 +816,10 @@ class ZoneExecutor:
             record.mode_sent = None
             return False
         if self._retrying(record, now):
+            assert record.retry_at is not None
+            record.waiting = (
+                f"Auto noch nicht bestätigt; neuer Versuch ab {record.retry_at.astimezone(self._zone):%H:%M} Uhr"
+            )
             return False
         return await self._send(zone.id, record, SetZoneMode(zone_id=zone.id, mode="auto"), why)
 
@@ -828,10 +854,17 @@ class ZoneExecutor:
             record.waiting = f"{zone.label} steht auf {mode}; F1 schaltet nur zwischen Aus und Auto"
             return
         if would == "auto" and zone.mode == "off":
+            if self._retrying(record, now):
+                # After a refusal or answers missing again and again (N-13).
+                return
             if await self._send(zone.id, record, SetZoneMode(zone_id=zone.id, mode="auto"), "Wärmepumpe läuft"):
                 record.off, record.auto_at = False, now
         elif would == "off" and zone.mode == "auto" and not self._hems.frost_active:
             if record.auto_at is not None and now - record.auto_at < ZONE1_OFF_GAP:
+                return
+            if record.night_on_until is not None and now < record.night_on_until:
+                local = record.night_on_until.astimezone(self._zone)
+                record.waiting = f"Die Nacht gab {zone.label} zurück; F1 schaltet sie bis {local:%H:%M} Uhr nicht aus"
                 return
             budget = self._gate.budget
             if budget is not None and not budget.allows(fallback=False):
@@ -844,8 +877,11 @@ class ZoneExecutor:
 
     # --- sending -------------------------------------------------------------------------------
 
-    async def _send(self, zone_id: str, record: _Zone, command: Command, why: str) -> bool:
-        """Through the write gate; True when it went out (also with an unknown outcome) or the zone shows it."""
+    async def _send(self, zone_id: str, record: _Zone, command: Command, why: str, *, patient: bool = False) -> bool:
+        """Through the write gate; True when it went out (also with an unknown outcome) or the zone shows it.
+
+        patient (giving back): the gate's few seconds between two commands of a zone are waited for once.
+        """
         now = self._clock()
         before = (record.off, record.mode_sent, record.mode_at)
         # Decided before the own off is marked below: was an own mode command still on its way?
@@ -856,7 +892,7 @@ class ZoneExecutor:
             record.off, record.mode_sent, record.mode_at = True, "off", now
         known = True
         try:
-            result = await self._gate.submit(command, expected_mode=OperatingMode.LIVE, source=Source.PLANNER)
+            result = await self._submit(command, patient=patient)
         except WriteOutcomeUnknown:
             sent, known = True, False
         except (WriteRejected, WriteNotExecuted) as err:
@@ -876,6 +912,7 @@ class ZoneExecutor:
                     return False
                 # Not sent because the zone already shows it.
                 record.retry_at = None
+                record.unknown = 0
                 record.mode_sent = command.mode
                 record.off = command.mode == "off"
                 return True
@@ -893,7 +930,28 @@ class ZoneExecutor:
                 record.override_c, record.override_until, record.shift_k = None, None, 0.0
                 record.changed_at = now
             self._remember(Action(now, f"{_describe(self._state.current, command)} ({why})", sent=True))
+            if known:
+                record.unknown = 0
+            else:
+                record.unknown += 1
+                if record.unknown > 1:
+                    # Again without an answer: the next attempt for the zone waits twice as long each time (5, 10,
+                    # 20, 30 min), instead of one command every few minutes (re-review 1.5.0, N-13).
+                    record.retry_at = now + min(UNKNOWN_WAIT_MAX, RETRY_AFTER * 2 ** (record.unknown - 2))
         return sent
+
+    async def _submit(self, command: Command, *, patient: bool) -> WriteResult:
+        waited = False
+        while True:
+            try:
+                return await self._gate.submit(command, expected_mode=OperatingMode.LIVE, source=Source.PLANNER)
+            except WriteRejected as err:
+                wait = err.retry_after
+                if waited or not patient or err.status != 429 or wait is None or wait > RATE_WAIT_MAX_S:
+                    raise
+            # Right after an own command of the zone (stopping, demo): once more after the gate's few seconds (N-15).
+            waited = True
+            await asyncio.sleep(wait)
 
     async def _would(self, zone_id: str, command: Command) -> bool:
         try:
@@ -1075,6 +1133,7 @@ class ZoneExecutor:
                     "night_off": record.night_off,
                     "mode_sent": record.mode_sent,
                     "mode_at": _iso(record.mode_at),
+                    "night_on_until": _iso(record.night_on_until),
                     "rest_until": _iso(record.rest_until),
                     "rest_reason": record.rest_reason,
                     "program_c": record.program_c,
@@ -1124,6 +1183,7 @@ class ZoneExecutor:
                     night_off=bool(item.get("night_off")),
                     mode_sent=str(sent) if recent else None,
                     mode_at=mode_at if recent else None,
+                    night_on_until=_time(item.get("night_on_until")),
                     rest_until=_time(item.get("rest_until")),
                     rest_reason=item.get("rest_reason") if isinstance(item.get("rest_reason"), str) else None,
                     program_c=_float(item.get("program_c")),

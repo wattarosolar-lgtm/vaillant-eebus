@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
+import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -1029,6 +1031,103 @@ async def test_a_new_connection_can_be_forced_while_a_zone_stays_off(rig: Rig, p
     assert forced.status_code == 200
     assert rig.gate.mode is OperatingMode.DEMO
     assert rig.settings.current.connection is Connection.EEBUS
+
+
+async def test_after_the_night_gave_zone1_back_f1_leaves_it_on_until_the_window_ends(rig: Rig) -> None:
+    # N-12: the night brought zone 1 back for a room at its loss; with the heat pump still standing F1 switched it
+    # off again 5 min later, until a room fell below its comfort band.
+    start = (rig.clock.now - timedelta(minutes=15)).time()
+    end_at = rig.clock.now + timedelta(hours=1, minutes=45)
+    rig.settings_hems(night_mode=PlannerMode.CONTROL, night_start=start, night_end=end_at.time())
+    rig.hems.would = "auto"
+    await rig.executor.step()
+    rig.hems.would = "off"
+    rig.later(6)
+    await rig.executor.step()
+    await eventually(lambda: rig.zone(MV_ZONE_1).mode == "off")
+    await rig.settle()
+    rig.plan_night(lambda _index: True, zone_id=MV_ZONE_1)
+    rig.later(1)
+    await rig.executor.step()
+    assert zone_state(rig, MV_ZONE_1).night_off
+
+    rig.plan_night(lambda _index: False, zone_id=MV_ZONE_1)
+    rig.later(1)
+    await rig.executor.step()
+    await eventually(lambda: rig.zone(MV_ZONE_1).mode == "auto")
+    await rig.settle()
+    for _ in range(3):
+        rig.later(10)
+        await rig.executor.step()
+
+    assert modes(rig, MV_ZONE_1) == ["off", "auto"]
+    assert "F1 schaltet sie bis" in (zone_state(rig, MV_ZONE_1).waiting or "")
+    # After the window F1 decides again.
+    rig.clock.now = end_at + timedelta(minutes=1)
+    rig.later(0)
+    await rig.executor.step()
+    assert modes(rig, MV_ZONE_1) == ["off", "auto", "off"]
+
+
+async def test_an_auto_without_an_answer_is_repeated_with_a_growing_pause(rig: Rig) -> None:
+    # N-13: with HTTP 500 again and again each attempt went out a few minutes after the last, all counted.
+    rig.settings_hems(night_mode=PlannerMode.CONTROL)
+    rig.plan_night(lambda _index: True)
+    await rig.executor.step()
+    await eventually(lambda: rig.zone(MV_ZONE_2).mode == "off")
+    await rig.settle()
+    rig.fake.service_status["climate.set_hvac_mode"] = 500
+    rig.plan_night(lambda _index: False)
+
+    sent_at = []
+    for _ in range(40):
+        rig.later(2)
+        before = len(modes(rig, MV_ZONE_2))
+        await rig.executor.step()
+        if len(modes(rig, MV_ZONE_2)) > before:
+            sent_at.append(rig.clock.now)
+        await rig.settle()
+
+    # In 80 min: 3 min while a command may still be on its way, then 5, 10, 20, 30 min.
+    gaps = [(later - earlier).total_seconds() / 60 for earlier, later in itertools.pairwise(sent_at)]
+    assert gaps == [4.0, 6.0, 10.0, 20.0, 30.0]
+    assert "neuer Versuch ab" in (zone_state(rig, MV_ZONE_2).waiting or "")
+
+
+async def test_giving_back_right_after_an_own_command_waits_for_the_gates_few_seconds(rig: Rig) -> None:
+    # N-15: release() within the gate's seconds between two commands was refused (429) and named the zone.
+    rig.gate._clock = time.monotonic
+    rig.gate._rate_limit_s = 0.3
+    rig.settings_hems(night_mode=PlannerMode.CONTROL)
+    rig.plan_night(lambda _index: True)
+    await rig.executor.step()
+    await eventually(lambda: rig.zone(MV_ZONE_2).mode == "off")
+
+    assert await rig.executor.release("Die App stoppt") == []
+    assert modes(rig, MV_ZONE_2) == ["off", "auto"]
+
+
+async def test_the_first_pass_of_an_hour_waits_for_its_plan_after_a_long_silence(rig: Rig) -> None:
+    # N-16: "no plan" counted from the last pass; after more than 30 min without one (heat pump out of reach) the
+    # first pass of an hour gave the zones back, seconds before the plan of the hour came.
+    rig.settings_hems(night_mode=PlannerMode.CONTROL)
+    rig.plan_night(lambda _index: True)
+    await rig.executor.step()
+    await eventually(lambda: rig.zone(MV_ZONE_2).mode == "off")
+    await rig.settle()
+    plan = rig.hems.plan
+    assert plan is not None
+    start = hour_start(rig.clock.now)
+    rig.clock.now = start + timedelta(hours=1, seconds=1)
+    rig.hems.plan = replace(plan, created_at=start + timedelta(minutes=45, seconds=1))
+
+    await rig.executor.step()
+
+    assert modes(rig, MV_ZONE_2) == ["off"] and zone_state(rig, MV_ZONE_2).off
+    # Planning stalls: 40 min after the newest plan the zones go back.
+    rig.clock.now = start + timedelta(hours=1, minutes=26)
+    await rig.executor.step()
+    assert modes(rig, MV_ZONE_2) == ["off", "auto"]
 
 
 # --- the cloud budget ------------------------------------------------------------------------------

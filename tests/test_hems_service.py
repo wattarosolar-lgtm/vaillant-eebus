@@ -554,7 +554,7 @@ async def test_a_cold_morning_goes_down_to_the_minimum_power_step_by_step(app: A
 async def test_on_control_the_night_holds_f2_starts_no_higher_and_hands_back_at_0(app: App) -> None:
     # Review 1.5.0, M-2: F2 had zone 2 at -2 K; the night started at -1 K (the zone went up) and after it F2 held
     # its -2 K for up to 3 h of heating up.
-    configure(app.settings, mode=PlannerMode.CONTROL, night_mode=PlannerMode.CONTROL)
+    configure(app.settings, mode=PlannerMode.CONTROL, night_mode=PlannerMode.CONTROL, flow_mode=PlannerMode.CONTROL)
     app.hems._flows[MV_ZONE_2] = _Flow(offset_k=-2.0)
     morning(app, minute=31)
     app.fake.open_meteo = open_meteo_hours(app.clock.now, celsius=-2.0)
@@ -566,10 +566,68 @@ async def test_on_control_the_night_holds_f2_starts_no_higher_and_hands_back_at_
     flow = app.hems.status().flow[0]
     assert (flow.offset_k, flow.holding) == (-2.0, "Nachtabsenkung läuft")
 
-    app.clock.now = app.clock.now.replace(hour=10, minute=0)
+    # Re-review, N-10: the plan of 10:00 comes before the sample that ends the night - it starts from 0 already.
+    app.clock.now = app.clock.now.replace(hour=10, minute=0, second=1)
+    await app.hems.plan_now()
+    assert app.hems.plan is not None
+    ten = app.hems.plan.hours[0].zones[1]
+    assert ten.shift_k == 0.0 and Part.FLOW not in ten.parts
+
     await app.hems.sample()
     flow = app.hems.status().flow[0]
     assert flow.offset_k == 0.0 and flow.holding is not None
+
+
+async def test_the_night_starts_at_its_own_start_while_f2_only_previews(app: App) -> None:
+    # Re-review, N-11: F2 on "Vorschau" sent nothing, the zone ran at 0 - the night starts at -1 K, not at F2's -2 K.
+    configure(app.settings, mode=PlannerMode.CONTROL, night_mode=PlannerMode.CONTROL)
+    app.hems._flows[MV_ZONE_2] = _Flow(offset_k=-2.0)
+    morning(app, minute=31)
+    app.fake.open_meteo = open_meteo_hours(app.clock.now, celsius=-2.0)
+    await app.hems.plan_now()
+
+    await app.hems.sample()
+
+    assert night_of(app, MV_ZONE_2).shift_k == -1.0
+
+
+async def test_without_buffer_values_the_minimum_power_takes_no_step_down(app: App) -> None:
+    # Re-review, N-14: the buffer was chosen but silent; the minimum could not be seen and the night went down to the
+    # band's end step by step.
+    app.fake.set(FLOW_SP_1, "31.2", unit="°C")
+    app.fake.set(FLOW_SP_2, "36.4", unit="°C")
+    configure(
+        app.settings,
+        mode=PlannerMode.CONTROL,
+        night_mode=PlannerMode.CONTROL,
+        buffer_entity=BUFFER,
+        zones=(
+            ZoneConfig(MV_ZONE_1, kind=ZoneKind.FLOOR, flow_setpoint_entity=FLOW_SP_1),
+            ZoneConfig(MV_ZONE_2, kind=ZoneKind.RADIATOR, flow_entity=FLOW_2, flow_setpoint_entity=FLOW_SP_2),
+        ),
+    )
+    app.home.watch()
+    await eventually(lambda: app.home.hems_sources.number(FLOW_SP_2) == 36.4)
+    morning(app, minute=31)
+    app.fake.open_meteo = open_meteo_hours(app.clock.now, celsius=-2.0)
+    await app.hems.plan_now()
+    app.hems.cycles.feed_power(app.clock.now - timedelta(minutes=1), 900.0)
+    await app.hems.sample()
+    assert night_of(app, MV_ZONE_2).shift_k == -1.0
+
+    app.clock.now += timedelta(minutes=20)
+    app.hems.cycles.feed_power(app.clock.now - timedelta(minutes=1), 900.0)
+    await app.hems.sample()
+    zone2 = night_of(app, MV_ZONE_2)
+    assert zone2.shift_k == -1.0 and "Puffer meldet sich nicht" in zone2.text
+
+    # The buffer reports again: the steps go on.
+    app.fake.set(BUFFER, "34.0", unit="°C")
+    await eventually(lambda: app.home.hems_sources.number(BUFFER) == 34.0)
+    app.clock.now += timedelta(minutes=5)
+    app.hems.cycles.feed_power(app.clock.now - timedelta(minutes=1), 900.0)
+    await app.hems.sample()
+    assert night_of(app, MV_ZONE_2).shift_k == -1.5
 
 
 async def test_after_a_restart_in_the_window_a_running_pause_is_no_stop(app: App, tmp_path: Path) -> None:
