@@ -366,6 +366,15 @@ class ZoneExecutor:
         zone = self._zone_now(zone_id)
         return zone is None or zone.mode != record.mode_sent
 
+    def _override_unsure(self, zone_id: str, record: _Zone, now: datetime) -> bool:
+        """An own quick veto the zone does not show yet may still be on its way: the gate follows it, or it was set
+        less than MODE_SETTLE ago (the cloud may show the state from before for a while; after a restart the gate
+        knows nothing). Until then a zone without quick veto says nothing about it (short review 1.5.0, as H-4 for
+        the mode)."""
+        if self._gate.settling(Control.ZONE_SETPOINT, zone_id):
+            return True
+        return record.changed_at is not None and now - record.changed_at < MODE_SETTLE
+
     def _usable_plan(self, now: datetime) -> tuple[Plan | None, bool]:
         """The plan to carry out now (made in this hour, fresh), and whether planning has stalled: the newest plan is
         older than PLAN_LOST, or there was none for that long since the start."""
@@ -465,9 +474,10 @@ class ZoneExecutor:
         if zone.mode == "auto" and (before is None or before[0] != "auto"):
             record.auto_at = now
         if before is None:
-            # The first state after a start: what was owned and is gone is no longer owned - unless an own mode
-            # command may still be on its way and the cloud shows the old mode meanwhile (review 1.5.0, H-4).
-            if record.override_c is not None and not zone.override:
+            # The first state after a start: what was owned and is gone is no longer owned - unless an own command
+            # may still be on its way and the cloud shows the state from before meanwhile (review 1.5.0, H-4; for
+            # the quick veto: short review 1.5.0).
+            if record.override_c is not None and not zone.override and not self._override_unsure(zone.id, record, now):
                 record.override_c, record.override_until, record.shift_k = None, None, 0.0
             if record.off and zone.mode != "off" and not self._mode_unsure(zone.id, record, now):
                 record.off = record.night_off = False
@@ -600,9 +610,13 @@ class ZoneExecutor:
         config = hems.zone(zone.id)
         target = _target(hour, config, hems.step_k, parts) if parts else 0.0
         if target == 0.0:
-            if record.override_c is not None and not zone.override:
+            if record.override_c is None:
+                return
+            if not zone.override and not self._override_unsure(zone.id, record, now):
                 record.override_c, record.override_until, record.shift_k = None, None, 0.0
-            elif record.override_c is not None and self._can_send() and not self._retrying(record, now):
+            elif self._can_send() and not self._retrying(record, now):
+                # Also while the zone does not show the own quick veto yet: it may still arrive (the cloud's echo)
+                # and would then run on unseen for hours (short review 1.5.0).
                 await self._send(zone.id, record, EndZoneOverride(zone_id=zone.id), "keine Verschiebung mehr")
             return
         if (why := self._blocked(zone, record, now)) is not None:

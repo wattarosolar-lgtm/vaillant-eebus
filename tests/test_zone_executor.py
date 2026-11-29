@@ -1175,6 +1175,59 @@ async def test_f1_leaving_control_while_its_auto_has_no_answer_sets_zone1_back(r
     assert not zone_state(rig, MV_ZONE_1).off
 
 
+async def own_quick_veto_in_the_echo(rig: Rig) -> None:
+    """The executor sets a quick veto; the integration then shows the cloud's state from before for a while."""
+    rig.fake.cloud_lag = 2.0
+    rig.plan(lambda _index: -1.0)
+    await rig.executor.step()
+    assert [service for service, _body in rig.calls()] == ["mypyllant.set_quick_veto"]
+    # The echo and the fall back to the old state have arrived; the quick veto comes after the lag.
+    await asyncio.sleep(0.3)
+    assert not rig.zone(MV_ZONE_2).override
+
+
+async def test_a_restart_in_the_echo_of_an_own_quick_veto_keeps_it_the_executors(rig: Rig, tmp_path: Path) -> None:
+    # The first state after the start showed no quick veto: the own one was dropped, and when it arrived it was
+    # taken for someone else's - the zone rested for up to 3 h and the night's steps stopped.
+    await own_quick_veto_in_the_echo(rig)
+    rig.gate._pending.clear()
+    again, hems = restarted(rig, tmp_path)
+    await again.step()
+    await eventually(lambda: rig.zone(MV_ZONE_2).override)
+    rig.later(1)
+    assert rig.hems.plan is not None
+    hems.plan = replace(rig.hems.plan, created_at=rig.clock.now)
+
+    await again.step()
+
+    zone = next(item for item in again.status().zones if item.zone_id == MV_ZONE_2)
+    assert zone.override_c == 20.0 and zone.rest_until is None
+    assert not any("von außen" in message for message in await messages(rig.log, LogCategory.HEMS))
+    # The plan back at 0: the executor ends its quick veto.
+    rig.plan(lambda _index: 0.0)
+    hems.plan = rig.hems.plan
+    await again.step()
+    assert rig.calls()[-1][0] == "mypyllant.cancel_quick_veto"
+
+
+async def test_a_plan_back_at_zero_in_the_echo_of_an_own_quick_veto_ends_it(rig: Rig) -> None:
+    # The zone did not show the own quick veto yet: the executor forgot it without ending it, and it ran on unseen
+    # (up to 4 h) once it arrived.
+    await own_quick_veto_in_the_echo(rig)
+    rig.plan(lambda _index: 0.0)
+
+    await rig.executor.step()
+
+    assert [service for service, _body in rig.calls()] == ["mypyllant.set_quick_veto", "mypyllant.cancel_quick_veto"]
+    await eventually(lambda: rig.zone(MV_ZONE_2).override)
+    await eventually(lambda: not rig.zone(MV_ZONE_2).override)
+    await rig.settle()
+    rig.later(1)
+    await rig.executor.step()
+    assert len(rig.calls()) == 2
+    assert zone_state(rig, MV_ZONE_2).override_c is None
+
+
 # --- the cloud budget ------------------------------------------------------------------------------
 
 
