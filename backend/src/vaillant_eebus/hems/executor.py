@@ -858,7 +858,9 @@ class ZoneExecutor:
                 # After a refusal or answers missing again and again (N-13).
                 return
             if await self._send(zone.id, record, SetZoneMode(zone_id=zone.id, mode="auto"), "Wärmepumpe läuft"):
-                record.off, record.auto_at = False, now
+                # Whether the zone is still the executor's decides _send: an auto with an unknown outcome keeps it
+                # until the zone shows auto (short review 1.5.0).
+                record.auto_at = now
         elif would == "off" and zone.mode == "auto" and not self._hems.frost_active:
             if record.auto_at is not None and now - record.auto_at < ZONE1_OFF_GAP:
                 return

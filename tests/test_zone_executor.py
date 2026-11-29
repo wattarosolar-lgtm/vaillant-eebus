@@ -1130,6 +1130,51 @@ async def test_the_first_pass_of_an_hour_waits_for_its_plan_after_a_long_silence
     assert modes(rig, MV_ZONE_2) == ["off", "auto"]
 
 
+# --- short review 1.5.0 (29.11.): F1's auto without an answer, the echo of an own quick veto ---------------------
+
+
+async def f1_auto_without_an_answer(rig: Rig) -> None:
+    """F1 switched zone 1 off; its auto, once the heat pump runs again, gets no answer (HTTP 500)."""
+    rig.hems.would = "off"
+    await rig.executor.step()
+    rig.later(6)
+    await rig.executor.step()
+    await eventually(lambda: rig.zone(MV_ZONE_1).mode == "off")
+    await rig.settle()
+    rig.fake.service_status["climate.set_hvac_mode"] = 500
+    rig.hems.would = "auto"
+    rig.later(1)
+    await rig.executor.step()
+    assert modes(rig, MV_ZONE_1) == ["off", "auto"]
+
+
+async def test_f1s_auto_without_an_answer_keeps_zone1_the_executors(rig: Rig) -> None:
+    # F1 took the zone for given back as soon as its auto went out, also with an unknown outcome: demo mode (or F1
+    # leaving "Steuern") then left the floor heating off without an owner.
+    await f1_auto_without_an_answer(rig)
+
+    assert zone_state(rig, MV_ZONE_1).off
+    assert await rig.executor.release("Demo-Betrieb") == [rig.zone(MV_ZONE_1).label]
+    assert rig.executor.sensors()[0].attributes["ausgeschaltet"] == [MV_ZONE_1]
+
+
+async def test_f1_leaving_control_while_its_auto_has_no_answer_sets_zone1_back(rig: Rig) -> None:
+    await f1_auto_without_an_answer(rig)
+    rig.settings_hems(zone1_mode=PlannerMode.PREVIEW)
+    await rig.settle()
+    rig.fake.service_status.clear()
+    rig.later(4)
+
+    await rig.executor.step()
+
+    assert modes(rig, MV_ZONE_1) == ["off", "auto", "auto"]
+    await eventually(lambda: rig.zone(MV_ZONE_1).mode == "auto")
+    await rig.settle()
+    rig.later(1)
+    await rig.executor.step()
+    assert not zone_state(rig, MV_ZONE_1).off
+
+
 # --- the cloud budget ------------------------------------------------------------------------------
 
 
