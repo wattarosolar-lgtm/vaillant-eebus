@@ -1228,6 +1228,39 @@ async def test_a_plan_back_at_zero_in_the_echo_of_an_own_quick_veto_ends_it(rig:
     assert zone_state(rig, MV_ZONE_2).override_c is None
 
 
+async def test_without_myvaillant_a_zone_left_off_is_forgotten_after_the_automations_time(
+    rig: Rig, pairing: PairingService, bridge_client: BridgeClient, tmp_path: Path
+) -> None:
+    # Forced to EEBUS while a zone stayed off: the app starts again on EEBUS and never sees the myVAILLANT zone
+    # again. The life sign rested for good, the hint stayed, and the automation set the zone to auto after every
+    # start of Home Assistant.
+    rig.settings_hems(night_mode=PlannerMode.CONTROL)
+    rig.plan_night(lambda _index: True)
+    await rig.executor.step()
+    await eventually(lambda: rig.zone(MV_ZONE_2).mode == "off")
+    await rig.settle()
+    eebus = WriteGate(bridge_client, pairing, rig.device, rig.settings, rig.log)
+    assert eebus.connection is Connection.EEBUS
+    again = ZoneExecutor(
+        cast(HemsService, FakeHems()), eebus, rig.device, rig.settings, rig.log, tmp_path, clock=rig.clock
+    )
+
+    await again.step()
+    rig.later(20)
+    await again.step()
+    # Long enough for the automation (15 min).
+    assert again.status().lifesign_at is None
+    assert again.sensors()[0].attributes["ausgeschaltet"] == [MV_ZONE_2]
+
+    rig.later(15)
+    await again.step()
+
+    assert again.status().lifesign_at == rig.clock.now
+    assert again.sensors()[0].attributes["ausgeschaltet"] == []
+    hems_log = await messages(rig.log, LogCategory.HEMS)
+    assert any("ohne myVAILLANT nicht mehr zu sehen" in message for message in hems_log)
+
+
 # --- the cloud budget ------------------------------------------------------------------------------
 
 

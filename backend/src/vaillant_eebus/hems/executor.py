@@ -113,6 +113,10 @@ PLAN_LOST = timedelta(minutes=40)
 MODE_SETTLE = timedelta(minutes=3)
 # While the zones are handed back before demo mode no pass sends; at the latest after this the hold ends anyway.
 HOLD_MAX = timedelta(minutes=10)
+# Without myVAILLANT (EEBUS) the executor never sees its zones again: a zone it left off is the Home Assistant
+# automation's (it acts after 15 min of silence); after this long the executor forgets it, and the life sign goes on
+# (short review 1.5.0).
+UNSEEN_FORGET = timedelta(minutes=30)
 
 # Which function's stage decides about a part of the shift. Defrost and store (block operation, 1.6.0) are not
 # carried out yet.
@@ -329,6 +333,7 @@ class ZoneExecutor:
         """Renew the life sign - not while zones the executor switched off are still off and it can no longer send
         (demo mode, not myVAILLANT): then the Home Assistant automation of the life sign sets them back to auto
         (review 1.5.0, M-13)."""
+        self._forget_unseen(now)
         left = self._left_off()
         if left:
             names = ", ".join(left)
@@ -339,6 +344,29 @@ class ZoneExecutor:
             )
             return
         self._alive_at = now
+
+    def _forget_unseen(self, now: datetime) -> None:
+        """Without myVAILLANT the zones the executor left off are forgotten once the life sign rested UNSEEN_FORGET:
+        otherwise it rested for good, the hint stayed, and the automation set the zones to auto after every start of
+        Home Assistant."""
+        if self._gate.connection is Connection.MYVAILLANT:
+            return
+        if now - (self._alive_at or self._started_at) < UNSEEN_FORGET:
+            return
+        forgotten = [zone_id for zone_id, record in self._zones.items() if record.off]
+        for zone_id in forgotten:
+            record = self._zones[zone_id]
+            record.off = record.night_off = False
+            record.mode_sent = None
+            self._log.add(
+                LogCategory.HEMS,
+                f"{self._label(zone_id)}: von der App ausgeschaltet und ohne myVAILLANT nicht mehr zu sehen. Die "
+                "App führt sie nicht mehr als ausgeschaltet; bitte prüfen, ob sie wieder auf Auto steht (Automation "
+                "„Zonen auf Auto, wenn die App schweigt“).",
+                problem=True,
+            )
+        if forgotten:
+            self._save()
 
     def _left_off(self) -> list[str]:
         """The zones the executor switched off while it cannot send (their labels)."""
