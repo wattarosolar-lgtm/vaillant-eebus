@@ -82,6 +82,16 @@ Alles startet auf Vorschau.
     direkt nach einem eigenen Befehl wartet die paar Sekunden ab, statt abgelehnt zu werden.
   - „Kein Plan“ zählt ab dem neuesten Plan (40 min): War die Wärmepumpe länger nicht erreichbar, gab die App ihre Zonen
     sonst kurz nach der vollen Stunde zurück und schaltete sie Sekunden später wieder.
+- **Aus der Kurzprüfung vor der Freigabe:**
+  - Bleibt das „Auto“ von „Zone 1 Aus/Auto“ ohne Antwort (Fehler der Cloud), gehört Zone 1 weiter der App, bis sie
+    Auto zeigt. Vorher galt sie sofort als zurückgegeben: Demo-Betrieb, Stopp oder „Zone 1 Aus/Auto“ weg von
+    „Steuern“ ließen die Fußbodenheizung dann aus, ohne dass jemand sie zurückstellte.
+  - Ein eigenes Quick-Veto, das myVAILLANT noch nicht zeigt, bleibt das der App: nach einem Neustart in diesem Moment
+    galt es sonst als fremd (bis zu 3 h Ruhe für die Zone), und geht der Plan gleich wieder auf 0, wird es beendet
+    statt vergessen (es lief sonst bis zu 4 h unbemerkt weiter).
+  - Nach einem erzwungenen Wechsel auf EEBUS mit einer noch ausgeschalteten Zone ruhte das Lebenszeichen für immer,
+    und die Automation stellte die Zone nach jedem Start von Home Assistant auf Auto. Jetzt vergisst die App die Zone
+    nach 30 min Ruhe (Eintrag im Protokoll).
 - **Rückfragen im eigenen Dialog** wie seit 1.4.4: auch „Steuern“ des Energiemanagements und seiner Funktionen und die
   zweite Frage vor Demo-Betrieb oder Wechsel der Anbindung („Trotzdem auf Demo“, „Trotzdem umstellen“). Mit dem
   Bestätigungsfenster des Browsers blieben sie sonst wortlos stehen.

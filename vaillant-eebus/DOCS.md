@@ -462,12 +462,16 @@ In der Vorschau zählt die App, wie viele Befehle es gewesen wären.
 **Zurückgeben:** Geht das Energiemanagement oder eine Funktion von „Steuern“ weg, wechselt die App in den
 Demo-Betrieb oder stoppt sie, beendet sie nur ihre eigenen Quick-Vetos und setzt nur die Zonen, die sie selbst
 ausgeschaltet hat, zurück auf Auto. Eine solche Zone bleibt in der Hand der App, solange myVAILLANT noch den alten
-Wert zeigt (etwa eine Minute nach jedem Schaltbefehl). Steht sie vor dem Demo-Betrieb (oder dem Wechsel der
-Anbindung) noch nicht wieder auf Auto – gerade erst geschaltet oder von myVAILLANT abgelehnt –, bleibt die App live und
-meldet es; bitte in einer Minute erneut versuchen oder die Zone in myVAILLANT auf Auto stellen. Nach einer zweiten
-Frage („Trotzdem umstellen“) geht es trotzdem: Die Zone bleibt dann aus, und das Lebenszeichen der Zonensteuerung ruht,
+Wert zeigt (etwa eine Minute nach jedem Schaltbefehl) und solange ein „Auto“ ohne Antwort blieb (Fehler der Cloud);
+ebenso ein eigenes Quick-Veto, das myVAILLANT noch nicht zeigt – auch über einen Neustart der App. Steht die Zone vor
+dem Demo-Betrieb (oder dem Wechsel der Anbindung) noch nicht wieder auf Auto – gerade erst geschaltet, ohne Antwort
+oder von myVAILLANT abgelehnt –, bleibt die App live und meldet es; bitte in einer Minute erneut versuchen oder die
+Zone in myVAILLANT auf Auto stellen. Nach einer zweiten Frage („Trotzdem auf Demo“ bzw. „Trotzdem umstellen“, im
+eigenen Dialog der App) geht es trotzdem: Die Zone bleibt dann aus, und das Lebenszeichen der Zonensteuerung ruht,
 bis sie wieder an ist – so stellt die Automation unten sie nach etwa 15 Minuten zurück, sofern Home Assistant die Zone
-schalten kann (sonst am Regler). Stürzt die App ab, endet ein Quick-Veto von selbst (höchstens 4 h). Für eine
+schalten kann (sonst am Regler). Nach einem Wechsel auf EEBUS sieht die App die myVAILLANT-Zone nicht mehr: Nach 30
+Minuten Ruhe führt sie die Zone nicht mehr als ausgeschaltet (Eintrag im Protokoll; bitte prüfen, ob sie wieder auf
+Auto steht), und das Lebenszeichen läuft weiter. Stürzt die App ab, endet ein Quick-Veto von selbst (höchstens 4 h). Für eine
 ausgeschaltete Zone gibt es die Automation **„Zonen auf Auto, wenn die App schweigt“** (Karte Zonensteuerung →
 Vorlage anzeigen → kopieren; in Home Assistant unter Automationen → Automation erstellen → ⋮ → „In YAML bearbeiten“
 einfügen): Kommt 15 Minuten kein Lebenszeichen, setzt sie die Zonen, die die App ausgeschaltet hat, auf Auto – nach
