@@ -58,6 +58,8 @@
     margin: 0 0 16px;
     font-size: 15px;
     line-height: 1.45;
+    /* A reason from the backend and the question below it stay apart. */
+    white-space: pre-line;
   }
 
   .actions {

@@ -59,7 +59,11 @@
         await setOperatingMode(mode, confirm);
       } catch (err) {
         // A zone the planner switched off is still off: demo only after a second, explicit question.
-        if (!(err instanceof ApiError) || !err.force || !window.confirm(`${err.message}\n\nTrotzdem auf Demo umstellen?`)) {
+        if (
+          !(err instanceof ApiError) ||
+          !err.force ||
+          !(await ask(`${err.message}\n\nTrotzdem auf Demo umstellen?`, 'Trotzdem auf Demo'))
+        ) {
           throw err;
         }
         await setOperatingMode(mode, confirm, true);

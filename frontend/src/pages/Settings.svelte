@@ -5,6 +5,7 @@
   import MyVaillantChoice from '../components/MyVaillantChoice.svelte';
   import StatusPill from '../components/StatusPill.svelte';
   import { ApiError, saveConnection } from '../lib/api';
+  import { ask } from '../lib/confirm.svelte';
   import { CONNECTION_NAMES, PROJECT_LINKS, gatewayName, groupedSki, skiEnding } from '../lib/texts';
   import type { Connection, ConnectionStatus, HomeAssistantState, MyVaillantEntities, PairingStatus } from '../lib/types';
 
@@ -48,7 +49,7 @@
         next = await saveConnection(to, entities);
       } catch (err) {
         // A zone the planner switched off is still off: switching only after a second, explicit question.
-        if (!(err instanceof ApiError) || !err.force || !window.confirm(`${err.message}\n\nTrotzdem umstellen?`)) {
+        if (!(err instanceof ApiError) || !err.force || !(await ask(`${err.message}\n\nTrotzdem umstellen?`, 'Trotzdem umstellen'))) {
           throw err;
         }
         next = await saveConnection(to, entities, true);

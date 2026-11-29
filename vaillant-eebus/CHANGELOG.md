@@ -82,6 +82,9 @@ Alles startet auf Vorschau.
     direkt nach einem eigenen Befehl wartet die paar Sekunden ab, statt abgelehnt zu werden.
   - „Kein Plan“ zählt ab dem neuesten Plan (40 min): War die Wärmepumpe länger nicht erreichbar, gab die App ihre Zonen
     sonst kurz nach der vollen Stunde zurück und schaltete sie Sekunden später wieder.
+- **Rückfragen im eigenen Dialog** wie seit 1.4.4: auch „Steuern“ des Energiemanagements und seiner Funktionen und die
+  zweite Frage vor Demo-Betrieb oder Wechsel der Anbindung („Trotzdem auf Demo“, „Trotzdem umstellen“). Mit dem
+  Bestätigungsfenster des Browsers blieben sie sonst wortlos stehen.
 
 ## 1.4.4
 

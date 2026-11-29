@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
 
   import { ApiError, getHems, getLocation, saveHemsSettings, setHemsMode } from '../lib/api';
+  import { ask } from '../lib/confirm.svelte';
   import { PLANNER_MODE_HINTS, PLANNER_MODE_LABELS, WEATHER_SOURCE_LABELS, ZONE_KIND_LABELS } from '../lib/texts';
   import type { EntityKind, HemsSettings, HemsStatus, PlannerMode, WeatherSource, ZoneConfig, ZoneKind } from '../lib/types';
   import { guardUnsaved } from '../lib/unsaved';
@@ -85,10 +86,11 @@
     }
     if (
       mode === 'control' &&
-      !window.confirm(
+      !(await ask(
         'Energiemanagement auf Steuern: Funktionen, die selbst auf Steuern stehen, senden dann an die Wärmepumpe. ' +
           'Fortfahren?',
-      )
+        'Auf „Steuern“',
+      ))
     ) {
       return;
     }

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { ApiError, getZoneAutomation, setFunctionMode } from '../lib/api';
+  import { ask } from '../lib/confirm.svelte';
   import { maybe, moment, signed } from '../lib/format';
   import { PLANNER_MODE_LABELS } from '../lib/texts';
   import type { FunctionStatus, HemsFunction, HemsStatus, PlannerMode, ZoneControlState } from '../lib/types';
@@ -30,6 +31,20 @@
       'direkt nach einer Abtauung, sonst bis 7:00 warten), darunter Zone 2 Schritt für Schritt bis zur Minimalleistung ' +
       'der Wärmepumpe, ohne dass sie abschaltet. Aufheizen ab dem Ende des Fensters.',
   };
+  // Asked before a function goes on "Steuern": what the user has to set up first.
+  const CONTROL_QUESTIONS: Record<HemsFunction, string> = {
+    zone1:
+      '„Zone 1 Aus/Auto“ auf Steuern: Die App schaltet Zone 1 dann selbst. Bitte vorher die eigene Automation in Home ' +
+      'Assistant abschalten und die Automation „Zonen auf Auto, wenn die App schweigt“ anlegen. Fortfahren?',
+    flow:
+      '„Vorlauf und Vorausschau“ auf Steuern: Die App verschiebt das Soll der Zone dann per Quick-Veto (höchstens ' +
+      '4 h, innerhalb des Bands der Zone). Bitte vorher das Zeitprogramm in myVAILLANT auf durchgehend Komfort ' +
+      'stellen und die Zone auf Auto. Fortfahren?',
+    night:
+      '„Nachtabsenkung“ auf Steuern: Die App schaltet die Zonen im Nachtfenster aus oder senkt sie per Quick-Veto. ' +
+      'Bitte vorher das Zeitprogramm der Zonen in myVAILLANT auf durchgehend Komfort stellen (ohne Absenkfenster), ' +
+      'die Zonen auf Auto, und die Automation „Zonen auf Auto, wenn die App schweigt“ anlegen. Fortfahren?',
+  };
   const ACTIONS_SHOWN = 10;
 
   let switching = $state<HemsFunction | null>(null);
@@ -44,36 +59,7 @@
     if (mode === item.mode || !item.available_modes.includes(mode)) {
       return;
     }
-    if (
-      mode === 'control' &&
-      item.function === 'night' &&
-      !window.confirm(
-        '„Nachtabsenkung“ auf Steuern: Die App schaltet die Zonen im Nachtfenster aus oder senkt sie per Quick-Veto. ' +
-          'Bitte vorher das Zeitprogramm der Zonen in myVAILLANT auf durchgehend Komfort stellen (ohne Absenkfenster), ' +
-          'die Zonen auf Auto, und die Automation „Zonen auf Auto, wenn die App schweigt“ anlegen. Fortfahren?',
-      )
-    ) {
-      return;
-    }
-    if (
-      mode === 'control' &&
-      item.function === 'zone1' &&
-      !window.confirm(
-        '„Zone 1 Aus/Auto“ auf Steuern: Die App schaltet Zone 1 dann selbst. Bitte vorher die eigene Automation in Home ' +
-          'Assistant abschalten und die Automation „Zonen auf Auto, wenn die App schweigt“ anlegen. Fortfahren?',
-      )
-    ) {
-      return;
-    }
-    if (
-      mode === 'control' &&
-      item.function === 'flow' &&
-      !window.confirm(
-        '„Vorlauf und Vorausschau“ auf Steuern: Die App verschiebt das Soll der Zone dann per Quick-Veto (höchstens ' +
-          '4 h, innerhalb des Bands der Zone). Bitte vorher das Zeitprogramm in myVAILLANT auf durchgehend Komfort ' +
-          'stellen und die Zone auf Auto. Fortfahren?',
-      )
-    ) {
+    if (mode === 'control' && !(await ask(CONTROL_QUESTIONS[item.function], 'Auf „Steuern“'))) {
       return;
     }
     switching = item.function;
