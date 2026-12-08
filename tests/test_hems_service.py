@@ -27,6 +27,7 @@ from vaillant_eebus.energy import EnergyMeter
 from vaillant_eebus.ha_client import HomeAssistantClient
 from vaillant_eebus.hems import service as service_module
 from vaillant_eebus.hems.config import HemsSettings, PlannerMode, WeatherSource, ZoneConfig, ZoneKind
+from vaillant_eebus.hems.forecast import hour_start
 from vaillant_eebus.hems.rules import Part
 from vaillant_eebus.hems.service import HemsService, _Flow
 from vaillant_eebus.home_assistant import HomeAssistant
@@ -334,6 +335,26 @@ async def test_without_a_heat_sensor_a_hint_says_the_house_model_does_not_learn(
     configure(app.settings, heat_heating_entity=None, mode=PlannerMode.OFF)
     await app.hems.plan_now()
     assert app.hems.status().problems == [NO_HEAT_SENSOR]
+
+
+async def test_the_plan_is_dated_after_the_learning(app: App, monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1.5.1 (B5): a plan begun shortly before the full hour, whose learning ran past it, was dated in the old hour;
+    # the executor took it for the new hour as stale (up to 15 minutes without a usable plan).
+    app.clock.now = hour_start(app.clock.now) + timedelta(minutes=58)
+    real_rooms = service_module._room_models
+
+    def long_rooms(*args: Any, **kwargs: Any) -> Any:
+        app.clock.now += timedelta(minutes=4)  # the learning runs past the full hour
+        return real_rooms(*args, **kwargs)
+
+    monkeypatch.setattr(service_module, "_room_models", long_rooms)
+    await app.hems.plan_now()
+
+    plan = app.hems.plan
+    assert plan is not None
+    assert plan.created_at == app.clock.now
+    assert hour_start(app.clock.now) <= plan.created_at
+    assert any(hour.start == hour_start(app.clock.now) for hour in plan.hours)
 
 
 async def test_switched_off_there_is_no_plan_but_counting_goes_on(app: App) -> None:

@@ -1777,25 +1777,28 @@ class HemsService:
     async def _make_plan(self) -> None:
         settings = self._settings.current
         hems = settings.hems
-        now = self._clock()
+        started = self._clock()
         problems: list[str] = []
         if self._home_assistant.client is None:
             problems.append("Ohne Home Assistant fehlen Prognose, Statistik und Räume.")
         elif not self.sources.connected:
             problems.append("Home Assistant ist nicht erreichbar.")
         if not self._backfilled and self._home_assistant.client is not None and self.sources.connected:
-            await self._backfill(now)
-        due = self._statistics_at is None or now - self._statistics_at >= STATISTICS_EVERY
+            await self._backfill(started)
+        due = self._statistics_at is None or started - self._statistics_at >= STATISTICS_EVERY
         if due and self.sources.connected:
-            await self._learn_house(now)
+            await self._learn_house(started)
         if self.history.problem:
             problems.append(self.history.problem)
-        if self._rooms_at is None or now - self._rooms_at >= ROOM_MODEL_EVERY:
-            await self._learn_rooms(now)
+        if self._rooms_at is None or started - self._rooms_at >= ROOM_MODEL_EVERY:
+            await self._learn_rooms(started)
         measured = self._measured_outdoor()
         forecast = await self.forecast.refresh(measured)
         if self.forecast.problem is not None:
             problems.append(self.forecast.problem)
+        # The plan's time only now: learning and fetching may run past the full hour, and a plan dated in the old
+        # hour is stale for the executor in the new one (1.5.1, B5).
+        now = self._clock()
         # Last in the list: a lasting hint, behind what is wrong only for now (the overview shows the first one).
         hints = []
         if hems.heat_heating_entity is None:
