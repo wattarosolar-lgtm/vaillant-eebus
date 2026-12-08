@@ -1796,11 +1796,18 @@ class HemsService:
         forecast = await self.forecast.refresh(measured)
         if self.forecast.problem is not None:
             problems.append(self.forecast.problem)
+        # Last in the list: a lasting hint, behind what is wrong only for now (the overview shows the first one).
+        hints = []
+        if hems.heat_heating_entity is None:
+            hints.append(
+                "Kein Wärmesensor fürs Heizen gewählt: Das Hausmodell lernt nicht und rechnet mit dem Startwert aus "
+                "der Heizlast (Einstellungen → Energiemanagement)."
+            )
         if hems.mode is PlannerMode.OFF:
-            self._plan, self._problems = None, problems
+            self._plan, self._problems = None, problems + hints
             return
         if forecast is None:
-            self._problems = problems
+            self._problems = problems + hints
             return
         heat_pump = self._state.current
         if heat_pump is None or not heat_pump.available or not heat_pump.connected:
@@ -1834,7 +1841,7 @@ class HemsService:
                 rooms=rooms,
             )
         )
-        self._plan, self._problems = plan, problems
+        self._plan, self._problems = plan, problems + hints
         current = hour_start(now)
         first = next((hour for hour in plan.hours if hour.start == current), None)
         if first is not None and current not in self._planned:

@@ -310,6 +310,32 @@ async def test_after_the_weather_entity_stepped_in_open_meteo_is_asked_again_aft
     assert len(app.fake.open_meteo_requests) == 2
 
 
+NO_HEAT_SENSOR = (
+    "Kein Wärmesensor fürs Heizen gewählt: Das Hausmodell lernt nicht und rechnet mit dem Startwert aus der Heizlast "
+    "(Einstellungen → Energiemanagement)."
+)
+
+
+async def test_without_a_heat_sensor_a_hint_says_the_house_model_does_not_learn(app: App) -> None:
+    # 1.5.1 (B4, acceptance 1.3.0): without a heat sensor the house model silently stayed at its start value.
+    configure(app.settings, heat_heating_entity=None, heat_load_w=8000.0, design_outdoor_c=-12.0)
+    await app.hems.plan_now()
+
+    status = app.hems.status()
+    assert status.problems == [NO_HEAT_SENSOR]
+    assert status.house is not None and not status.house.learned
+    assert app.hems.plan is not None
+
+    # Behind what is wrong only for now: the overview shows the first problem.
+    configure(app.settings, heat_heating_entity=None, latitude=None)
+    await app.hems.plan_now()
+    assert app.hems.status().problems == ["Für Open-Meteo fehlt der Standort in den Einstellungen.", NO_HEAT_SENSOR]
+    # Switched off as well: the house model learns (or not) all the same.
+    configure(app.settings, heat_heating_entity=None, mode=PlannerMode.OFF)
+    await app.hems.plan_now()
+    assert app.hems.status().problems == [NO_HEAT_SENSOR]
+
+
 async def test_switched_off_there_is_no_plan_but_counting_goes_on(app: App) -> None:
     configure(app.settings, mode=PlannerMode.OFF)
 
