@@ -166,7 +166,11 @@ def calm_hours(temperature: Series, setpoint: Series, valve: Series, outdoor: Se
         start = 0
         while start < len(run):
             first = times[run[start]]
-            chunk = [index for index in run[start:] if times[index] - first < HOUR]
+            # The samples of the next hour: walk on from start (filtering the rest of the run each time was quadratic).
+            end = start + 1
+            while end < len(run) and times[run[end]] - first < HOUR:
+                end += 1
+            chunk = run[start:end]
             if times[chunk[-1]] - first < HOUR - timedelta(minutes=10):
                 break
             valves = [value for index in chunk if (value := openings[index]) is not None]

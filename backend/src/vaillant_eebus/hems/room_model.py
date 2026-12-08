@@ -124,11 +124,21 @@ def segments(times: Sequence[datetime], keep: Callable[[int], bool]) -> list[lis
 
 def at(series: Series, moment: datetime) -> float | None:
     """The sample of series at moment or the last one before (within MAX_STEP)."""
+    return values_at(series, (moment,))[0]
+
+
+def values_at(series: Series, moments: Sequence[datetime]) -> list[float | None]:
+    """at() for many moments; the series' times are listed once.
+
+    at() per moment listed them every time: over 21 days of nine rooms learn() held the event loop for a minute on a
+    PC and for many minutes on a Home Assistant Green (1.5.1).
+    """
     times = [point[0] for point in series]
-    index = bisect.bisect_right(times, moment) - 1
-    if index < 0 or moment - series[index][0] > MAX_STEP:
-        return None
-    return series[index][1]
+    result: list[float | None] = []
+    for moment in moments:
+        index = bisect.bisect_right(times, moment) - 1
+        result.append(None if index < 0 or moment - times[index] > MAX_STEP else series[index][1])
+    return result
 
 
 def learn(
@@ -146,13 +156,13 @@ def learn(
     """zone_off: 1 while the room's zone is switched off (no heat at all, whatever the valve; K5)."""
     times = [point[0] for point in temperature]
     temps = [point[1] for point in temperature]
-    out = [at(outdoor, moment) for moment in times]
-    pw = [at(power, moment) for moment in times]
-    vv = [at(valve, moment) for moment in times] if valve else [None] * len(times)
-    fl = [at(flow, moment) for moment in times] if flow else [None] * len(times)
-    sp = [at(setpoint, moment) for moment in times] if setpoint else [None] * len(times)
-    trv = [at(trv_setpoint, moment) for moment in times] if trv_setpoint else [None] * len(times)
-    off = [at(zone_off, moment) for moment in times] if zone_off else [None] * len(times)
+    out = values_at(outdoor, times)
+    pw = values_at(power, times)
+    vv = values_at(valve, times) if valve else [None] * len(times)
+    fl = values_at(flow, times) if flow else [None] * len(times)
+    sp = values_at(setpoint, times) if setpoint else [None] * len(times)
+    trv = values_at(trv_setpoint, times) if trv_setpoint else [None] * len(times)
+    off = values_at(zone_off, times) if zone_off else [None] * len(times)
 
     # Cooling: the zone switched off, the valve (nearly) closed, or without valve data the heat pump standing still.
     def no_heat(index: int) -> bool:
@@ -280,8 +290,8 @@ def _startups(times: Sequence[datetime], temps: Sequence[float], power: Series) 
             starts.append(moment)
     result = []
     for start in starts:
-        first = bisect.bisect_left(times, start)
-        window = [i for i in range(first, len(times)) if times[i] - start <= STARTUP_MAX]
+        # Only the samples up to STARTUP_MAX after the start (searching to the end of the series made it quadratic).
+        window = range(bisect.bisect_left(times, start), bisect.bisect_right(times, start + STARTUP_MAX))
         if len(window) < 4:
             continue
         lowest = min(window, key=lambda i: temps[i])
@@ -318,8 +328,8 @@ def _overshoots(
         target = setpoints[index]
         if target is None:
             continue
-        window = [temps[i] for i in range(index, len(times)) if times[i] - times[index] <= OVERSHOOT_WITHIN]
-        excess = max(window) - target
+        end = bisect.bisect_right(times, times[index] + OVERSHOOT_WITHIN, lo=index)
+        excess = max(temps[index:end]) - target
         if excess > 0:
             result.append(excess)
     return result
