@@ -21,7 +21,7 @@ import json
 import logging
 import os
 import statistics
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from pathlib import Path
@@ -120,7 +120,7 @@ from vaillant_eebus.hems.windows import Outside, Signal, WindowDetector, WindowE
 from vaillant_eebus.home_assistant import POWER_SENSOR, HomeAssistant
 from vaillant_eebus.log_store import LogCategory, LogStore
 from vaillant_eebus.room_data import RoomControlMode, at_least, details_to_json, effective_stage
-from vaillant_eebus.settings import Connection, ExportGroup, OperatingMode, Room, SettingsStore
+from vaillant_eebus.settings import Connection, ExportGroup, OperatingMode, Room, Settings, SettingsStore
 from vaillant_eebus.state import HeatPumpState, StateHub
 
 _LOGGER = logging.getLogger(__name__)
@@ -546,6 +546,9 @@ class HemsService:
         self._planned: dict[datetime, PlanHour] = {}
         self._logged_changes: list[tuple[datetime, str]] | None = None
         self._wake = asyncio.Event()
+        # One plan at a time: the planning loop and the API (new settings, new stage) both plan, and the learning in
+        # the worker thread reads the statistics that another plan's update would change meanwhile (1.5.1).
+        self._planning_lock = asyncio.Lock()
         self._sampled: list[Callable[[datetime], Awaitable[None]]] = []
         self._flow_advisor: Callable[[str, FlowHint], tuple[FlowHint, str | None] | None] | None = None
         self._updated: list[Callable[[], None]] = []
@@ -694,10 +697,11 @@ class HemsService:
         return hems
 
     async def plan_now(self) -> None:
-        try:
-            await self._make_plan()
-        except Exception:
-            _LOGGER.exception("Planning failed")
+        async with self._planning_lock:
+            try:
+                await self._make_plan()
+            except Exception:
+                _LOGGER.exception("Planning failed")
         self._notify()
 
     def _notify(self) -> None:
@@ -1955,35 +1959,21 @@ class HemsService:
         self._statistics_at = now
         if self.history.problem is not None:
             return
-        outdoor = self.history.means(outdoor_entity)
-        heating = hourly_changes(
-            self.history.rows(hems.heat_heating_entity), self.sources.kwh_factor(hems.heat_heating_entity) or 1.0
+        # 400 days of statistics: fitted in a worker thread, the event loop stays free (1.5.1). Nothing changes the
+        # statistics meanwhile (one plan at a time, _planning_lock).
+        self._models.house, self._models.flow_lines = await asyncio.to_thread(
+            _house_models,
+            self.history,
+            hems,
+            outdoor_entity=outdoor_entity,
+            power_entity=power_entity,
+            rooms=rooms,
+            heating_factor=self.sources.kwh_factor(hems.heat_heating_entity) or 1.0,
+            dhw_factor=self.sources.kwh_factor(hems.heat_dhw_entity) or 1.0,
+            watt_factor=self.sources.watt_factor(power_entity) or 1.0,
+            radiation_wh=dict(self._models.radiation_wh),
+            zone=self._zone,
         )
-        dhw = hourly_changes(
-            self.history.rows(hems.heat_dhw_entity), self.sources.kwh_factor(hems.heat_dhw_entity) or 1.0
-        )
-        watt_factor = self.sources.watt_factor(power_entity) or 1.0
-        power = {hour: value * watt_factor for hour, value in self.history.means(power_entity).items()}
-        indoor = [self.history.means(room) for room in rooms]
-        days = daily_values(
-            heating_kwh=heating, dhw_kwh=dhw, power_w=power, outdoor_c=outdoor, indoor_c=indoor, zone=self._zone
-        )
-        house = fit_house(days, heating_limit_c=hems.heating_limit_c, radiation_wh=self._models.radiation_wh)
-        if house is not None:
-            difference = {
-                hour: statistics.fmean(values) - outdoor[hour]
-                for hour in outdoor
-                if (values := [room[hour] for room in indoor if hour in room])
-            }
-            house = replace(house, lag_h=find_lag(heating, difference), cop=fit_cop(days))
-        self._models.house = house
-        lines = {}
-        for zone in hems.zones:
-            entity = zone.flow_setpoint_entity or zone.flow_entity
-            line = _flow_line(self.history.means(entity), outdoor, hems.heating_limit_c)
-            if line is not None:
-                lines[zone.zone_id] = line
-        self._models.flow_lines = lines
 
     async def _learn_rooms(self, now: datetime) -> None:
         settings = self._settings.current
@@ -1997,38 +1987,9 @@ class HemsService:
         names += [f"zone_off:{zone_id}" for zone_id in {room.zone_id for room in settings.rooms if room.zone_id}]
         names += ["buffer", "dhw", *[f"flow_setpoint:{zone.zone_id}" for zone in settings.hems.zones]]
         series = await self.samples.series_async(names, now - timedelta(days=21))
-        self._minimum = self._learn_minimum(series)
-        models = {}
-        for room in settings.rooms:
-            kind = settings.hems.zone(room.zone_id).kind if room.zone_id else None
-            models[room.entity_id] = learn(
-                temperature=series[room_series(room.entity_id, "temperature")],
-                outdoor=series["outdoor"],
-                power=series["power"],
-                valve=series[room_series(room.entity_id, "valve")],
-                flow=series.get(f"flow:{room.zone_id}", []),
-                trv_setpoint=series[room_series(room.entity_id, "trv_setpoint")],
-                setpoint=series[room_series(room.entity_id, "setpoint")],
-                zone_off=series.get(f"zone_off:{room.zone_id}", []),
-                kind=kind.value if kind is not None else "radiator",
-            )
-        self._models.rooms = models
-
-    def _learn_minimum(self, series: Mapping[str, list[tuple[datetime, float]]]) -> list[BandMinimum]:
-        """The heat pump's minimum power per outdoor band: the buffer above a steady flow setpoint (F3)."""
-        target: dict[datetime, float] = {}
-        for zone in self._settings.current.hems.zones:
-            for moment, value in series.get(f"flow_setpoint:{zone.zone_id}", []):
-                target[moment] = max(value, target.get(moment, value))
-        phases = minimum_phases(
-            power=series.get("power", []),
-            buffer=series.get("buffer", []),
-            target=sorted(target.items()),
-            outdoor=series.get("outdoor", []),
-            dhw=series.get("dhw", []),
-            defrosts=[item.at for item in self.cycles.defrosts],
-        )
-        return minimum_by_band(phases)
+        defrosts = [item.at for item in self.cycles.defrosts]
+        # 21 days of samples: learned in a worker thread, the event loop stays free (1.5.1).
+        self._minimum, self._models.rooms = await asyncio.to_thread(_room_models, settings, series, defrosts)
 
     # --- helpers -----------------------------------------------------------------
 
@@ -2407,6 +2368,86 @@ def _learned(model: RoomModel) -> RoomLearned:
         learned={name: value.learned for name, value in values.items()},
         learning=model.learning,
     )
+
+
+# --- learning in a worker thread (1.5.1): only from the arguments, nothing of the service's state ---------------------
+
+
+def _room_models(
+    settings: Settings, series: Mapping[str, list[tuple[datetime, float]]], defrosts: Sequence[datetime]
+) -> tuple[list[BandMinimum], dict[str, RoomModel]]:
+    """The heat pump's minimum power per outdoor band and the model of each room, from 21 days of samples."""
+    models = {}
+    for room in settings.rooms:
+        kind = settings.hems.zone(room.zone_id).kind if room.zone_id else None
+        models[room.entity_id] = learn(
+            temperature=series[room_series(room.entity_id, "temperature")],
+            outdoor=series["outdoor"],
+            power=series["power"],
+            valve=series[room_series(room.entity_id, "valve")],
+            flow=series.get(f"flow:{room.zone_id}", []),
+            trv_setpoint=series[room_series(room.entity_id, "trv_setpoint")],
+            setpoint=series[room_series(room.entity_id, "setpoint")],
+            zone_off=series.get(f"zone_off:{room.zone_id}", []),
+            kind=kind.value if kind is not None else "radiator",
+        )
+    return _minimum_power(settings.hems.zones, series, defrosts), models
+
+
+def _minimum_power(
+    zones: Sequence[ZoneConfig], series: Mapping[str, list[tuple[datetime, float]]], defrosts: Sequence[datetime]
+) -> list[BandMinimum]:
+    """The heat pump's minimum power per outdoor band: the buffer above a steady flow setpoint (F3)."""
+    target: dict[datetime, float] = {}
+    for zone in zones:
+        for moment, value in series.get(f"flow_setpoint:{zone.zone_id}", []):
+            target[moment] = max(value, target.get(moment, value))
+    phases = minimum_phases(
+        power=series.get("power", []),
+        buffer=series.get("buffer", []),
+        target=sorted(target.items()),
+        outdoor=series.get("outdoor", []),
+        dhw=series.get("dhw", []),
+        defrosts=defrosts,
+    )
+    return minimum_by_band(phases)
+
+
+def _house_models(
+    history: StatisticsHistory,
+    hems: HemsSettings,
+    *,
+    outdoor_entity: str | None,
+    power_entity: str | None,
+    rooms: Sequence[str],
+    heating_factor: float,
+    dhw_factor: float,
+    watt_factor: float,
+    radiation_wh: Mapping[date, float],
+    zone: tzinfo,
+) -> tuple[HouseModel | None, dict[str, tuple[float, float]]]:
+    """The house model (heat loss, gains, delay, Arbeitszahl) and the flow line of each zone from the statistics."""
+    outdoor = history.means(outdoor_entity)
+    heating = hourly_changes(history.rows(hems.heat_heating_entity), heating_factor)
+    dhw = hourly_changes(history.rows(hems.heat_dhw_entity), dhw_factor)
+    power = {hour: value * watt_factor for hour, value in history.means(power_entity).items()}
+    indoor = [history.means(room) for room in rooms]
+    days = daily_values(heating_kwh=heating, dhw_kwh=dhw, power_w=power, outdoor_c=outdoor, indoor_c=indoor, zone=zone)
+    house = fit_house(days, heating_limit_c=hems.heating_limit_c, radiation_wh=dict(radiation_wh))
+    if house is not None:
+        difference = {
+            hour: statistics.fmean(values) - outdoor[hour]
+            for hour in outdoor
+            if (values := [room[hour] for room in indoor if hour in room])
+        }
+        house = replace(house, lag_h=find_lag(heating, difference), cop=fit_cop(days))
+    lines = {}
+    for item in hems.zones:
+        entity = item.flow_setpoint_entity or item.flow_entity
+        line = _flow_line(history.means(entity), outdoor, hems.heating_limit_c)
+        if line is not None:
+            lines[item.zone_id] = line
+    return house, lines
 
 
 def _flow_line(

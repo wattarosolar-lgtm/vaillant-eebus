@@ -6,6 +6,8 @@ import ast
 import asyncio
 import contextlib
 import json
+import threading
+import time as time_module
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time, timedelta
@@ -23,6 +25,7 @@ from vaillant_eebus.api import INGRESS_CLIENT, create_app
 from vaillant_eebus.bridge_client import Backoff, BridgeClient
 from vaillant_eebus.energy import EnergyMeter
 from vaillant_eebus.ha_client import HomeAssistantClient
+from vaillant_eebus.hems import service as service_module
 from vaillant_eebus.hems.config import HemsSettings, PlannerMode, WeatherSource, ZoneConfig, ZoneKind
 from vaillant_eebus.hems.rules import Part
 from vaillant_eebus.hems.service import HemsService, _Flow
@@ -987,3 +990,69 @@ async def test_the_look_back_survives_a_restart(app: App, tmp_path: Path) -> Non
 
     assert history[-1].planned is not None
     assert history[-1].planned.zones
+
+
+# --- 1.5.1: compute time ---------------------------------------------------------------------------------------------
+
+
+async def test_the_models_are_learned_in_a_worker_thread_and_the_loop_stays_free(
+    app: App, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A4: on a Home Assistant Green the hourly learning held the event loop for minutes (UI, write gate, life signs).
+    threads: list[str] = []
+    real_rooms, real_house = service_module._room_models, service_module._house_models
+
+    def slow_rooms(*args: Any, **kwargs: Any) -> Any:
+        threads.append(threading.current_thread().name)
+        time_module.sleep(0.5)  # a long learning holds its own thread
+        return real_rooms(*args, **kwargs)
+
+    def house(*args: Any, **kwargs: Any) -> Any:
+        threads.append(threading.current_thread().name)
+        return real_house(*args, **kwargs)
+
+    monkeypatch.setattr(service_module, "_room_models", slow_rooms)
+    monkeypatch.setattr(service_module, "_house_models", house)
+    loop = asyncio.get_running_loop()
+    gaps: list[float] = []
+
+    async def tick() -> None:
+        last = loop.time()
+        while True:
+            await asyncio.sleep(0.02)
+            gaps.append(loop.time() - last)
+            last = loop.time()
+
+    ticker = asyncio.create_task(tick())
+    try:
+        await app.hems.plan_now()
+    finally:
+        ticker.cancel()
+
+    assert len(threads) == 2
+    assert threading.main_thread().name not in threads
+    assert max(gaps) < 0.3
+    status = app.hems.status()
+    assert status.house is not None and status.house.learned
+    assert app.hems.plan is not None
+
+
+async def test_two_plans_never_run_at_the_same_time(app: App, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The API plans after new settings while the planning loop may be learning in its thread; the statistics it
+    # reads there must not change meanwhile.
+    running: list[int] = []
+    most: list[int] = []
+    real = app.hems._make_plan
+
+    async def make_plan() -> None:
+        running.append(1)
+        most.append(len(running))
+        await asyncio.sleep(0.05)
+        await real()
+        running.pop()
+
+    monkeypatch.setattr(app.hems, "_make_plan", make_plan)
+
+    await asyncio.gather(app.hems.plan_now(), app.hems.plan_now())
+
+    assert most == [1, 1]
