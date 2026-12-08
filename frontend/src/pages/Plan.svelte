@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
 
+  import HouseModelCard from '../components/HouseModelCard.svelte';
   import StatusPill from '../components/StatusPill.svelte';
   import { ApiError, downloadPlan, getHems, getPlan } from '../lib/api';
   import { formatNumber, maybe, moment, signed } from '../lib/format';
@@ -126,7 +127,7 @@
       <p class="secondary">
         Was das Energiemanagement in den nächsten 48 Stunden je Stunde vorhat, mit Grund. Gesendet wird nur, was eine
         Funktion auf „Steuern“ plant (Einstellungen → Energiemanagement → Zonensteuerung); alles andere ist Vorschau.
-        Abtaurisiko und Blockbetrieb zeigt der Plan nur (kommen mit 1.6.0).
+        Abtaurisiko und Blockbetrieb zeigt der Plan nur (kommen mit 1.7.0).
         {#if plan.created_at}Geplant {moment(plan.created_at)} Uhr.{/if}
       </p>
       {#if status.problems.length > 0}
@@ -200,6 +201,8 @@
         {/if}
       </section>
     {/if}
+
+    <HouseModelCard {status} />
 
     <section class="card" aria-labelledby="plan-title">
       <h3 id="plan-title">Nächste 48 Stunden</h3>
