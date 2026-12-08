@@ -26,6 +26,7 @@ from vaillant_eebus.hems.cycles import (
     Run,
     detect_defrosts,
     detect_runs,
+    lookup,
     split_run,
     summarize,
     value_at,
@@ -559,7 +560,7 @@ def test_a_run_into_the_frost_counts_its_hours_where_they_ran() -> None:
     # temperature below 0 °C - "unter 0 °C" showed 13 defrosts on 1.2 running hours (1.88 per hour).
     outdoor = [(T0, 1.0), (T0 + timedelta(hours=1), -0.5), (T0 + timedelta(hours=2), -2.0)]
     run = Run(start=T0 + minutes(30), end=T0 + timedelta(hours=5), energy_wh=4000.0, outdoor_c=1.0)
-    pieces = split_run(run, outdoor, lambda _moment: 80.0, T0 + timedelta(hours=6))
+    pieces = split_run(run, lookup(outdoor), lambda _moment: 80.0, T0 + timedelta(hours=6))
     defrosts = [Defrost(at=T0 + timedelta(hours=hour), minutes=5.0, peak_w=1800.0, outdoor_c=-2.0) for hour in (3, 4)]
 
     assert [piece[2] for piece in pieces] == [30.0, 60.0, 60.0, 60.0, 60.0]
@@ -577,7 +578,7 @@ def test_humidity_counts_once() -> None:
     # 20 hours at 0-2 °C in fog (95 %) with 9 defrosts: the rate is learned per hour of normal humidity
     # (20 h weigh 30), so the forecast's factor 1.5 brings it back to what was seen - not 1.5 times more.
     run = Run(start=T0, end=T0 + timedelta(hours=20), energy_wh=1.0, outdoor_c=1.0)
-    foggy = replace(run, pieces=split_run(run, [(T0, 1.0)], lambda _moment: 95.0, T0 + timedelta(hours=21)))
+    foggy = replace(run, pieces=split_run(run, lookup([(T0, 1.0)]), lambda _moment: 95.0, T0 + timedelta(hours=21)))
     defrosts = [Defrost(at=T0 + timedelta(hours=hour), minutes=5.0, peak_w=1800.0, outdoor_c=1.0) for hour in range(9)]
 
     rates = learn_rates([foggy], defrosts, T0 + timedelta(hours=21))

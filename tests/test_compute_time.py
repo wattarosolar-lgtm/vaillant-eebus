@@ -1,4 +1,4 @@
-"""Compute time on a Home Assistant Green (1.5.1): the learning over 21 days of samples must stay linear.
+"""Compute time on a Home Assistant Green (1.5.1): learning from 21 days of samples must stay linear.
 
 The Green runs Python 8-12 times slower than a PC. In 1.5.0 the room model looked every sample up by listing the
 whole series again; over 21 days of nine rooms that held the event loop for a minute on a PC. The new functions must
@@ -14,10 +14,12 @@ import statistics
 import time as time_module
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
 from vaillant_eebus.hems import room_model
+from vaillant_eebus.hems.cycles import CycleTracker, lookup, value_at
 from vaillant_eebus.hems.room_model import MAX_STEP, OVERSHOOT_WITHIN, STARTUP_MAX, Series, learn, values_at
 from vaillant_eebus.rooms import regulation
 from vaillant_eebus.rooms.regulation import CalmHour, calm_hours
@@ -230,4 +232,54 @@ def test_learning_a_room_from_21_days_takes_well_under_a_second() -> None:
     took = time_module.perf_counter() - began
 
     assert model.tau_h.learned and hours
+    assert took < 1.0
+
+
+# --- A2: the heat pump's runs ----------------------------------------------------------------------------------------
+
+
+def old_value_at(points: Series, moment: datetime) -> float | None:
+    index = bisect.bisect_right([point[0] for point in points], moment) - 1
+    if index < 0 or math.isnan(points[index][1]):
+        return None
+    return points[index][1]
+
+
+def power_history(days: float) -> tuple[list[tuple[datetime, float]], list[tuple[datetime, float]]]:
+    """Power every 2 min (the myVAILLANT rhythm) with runs, pauses, a gap now and then; outdoor every 2 min too."""
+    power, outdoor = [], []
+    moment = T0
+    while moment < T0 + timedelta(days=days):
+        minute = int((moment - T0).total_seconds() / 60)
+        watts = 15.0 if minute % 65 >= 45 else 750.0
+        power.append((moment, math.nan if minute % 997 < 4 else watts))
+        outdoor.append((moment, round(2.0 + 4.0 * math.sin(minute / 1440 * 2 * math.pi), 1)))
+        moment += timedelta(minutes=2)
+    return power, outdoor
+
+
+def test_the_outdoor_lookup_gives_what_value_at_gave() -> None:
+    rng = random.Random(3)
+    for _ in range(200):
+        points = [(moment, math.nan if rng.random() < 0.1 else value) for moment, value in random_series(rng)]
+        moments = [T0 + timedelta(minutes=rng.randint(-20, 1500)) for _ in range(60)]
+        moments += [moment for moment, _value in points]
+        outdoor_at = lookup(points)
+
+        assert [outdoor_at(moment) for moment in moments] == [old_value_at(points, moment) for moment in moments]
+        assert [value_at(points, moment) for moment in moments[:20]] == [
+            old_value_at(points, moment) for moment in moments[:20]
+        ]
+
+
+def test_importing_ten_days_of_runs_after_a_start_is_quick(tmp_path: Path) -> None:
+    power, outdoor = power_history(10)
+    tracker = CycleTracker(tmp_path, clock=lambda: T0 + timedelta(days=10))
+
+    began = time_module.perf_counter()
+    tracker.import_history(power, outdoor)
+    took = time_module.perf_counter() - began
+
+    assert len(tracker.runs) > 200
+    assert all(run.pieces for run in tracker.runs)
     assert took < 1.0

@@ -121,10 +121,20 @@ class CycleStats:
 
 def value_at(points: Points, moment: datetime) -> float | None:
     """The value that held at moment (step function); None in a gap."""
-    index = bisect.bisect_right([point[0] for point in points], moment) - 1
-    if index < 0 or math.isnan(points[index][1]):
-        return None
-    return points[index][1]
+    return lookup(points)(moment)
+
+
+def lookup(points: Points) -> Callable[[datetime], float | None]:
+    """value_at() for many moments: the times are listed once, not for every moment (1.5.1)."""
+    times = [point[0] for point in points]
+
+    def value(moment: datetime) -> float | None:
+        index = bisect.bisect_right(times, moment) - 1
+        if index < 0 or math.isnan(points[index][1]):
+            return None
+        return points[index][1]
+
+    return value
 
 
 def detect_runs(points: Points, now: datetime) -> list[Run]:
@@ -190,9 +200,13 @@ def band_index(outdoor_c: float) -> int:
 
 
 def split_run(
-    run: Run, outdoor: Points, humidity_at: Callable[[datetime], float | None], now: datetime
+    run: Run,
+    outdoor_at: Callable[[datetime], float | None],
+    humidity_at: Callable[[datetime], float | None],
+    now: datetime,
 ) -> tuple[Piece, ...]:
-    """The run cut at full hours; each piece with the outdoor value in its middle and that hour's humidity.
+    """The run cut at full hours; each piece with the outdoor value in its middle (outdoor_at, see lookup()) and that
+    hour's humidity.
 
     A run that starts at +1 °C and runs into the frost counts its later hours there, not all at its start (K2).
     """
@@ -202,8 +216,7 @@ def split_run(
     while moment < end:
         cut = min(end, moment.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1))
         middle = moment + (cut - moment) / 2
-        celsius = value_at(outdoor, middle) if outdoor else None
-        pieces.append((celsius, humidity_at(middle), round((cut - moment).total_seconds() / 60, 2)))
+        pieces.append((outdoor_at(middle), humidity_at(middle), round((cut - moment).total_seconds() / 60, 2)))
         moment = cut
     return tuple(pieces)
 
@@ -314,18 +327,19 @@ class CycleTracker:
         now = self.clock()
         start = power[0][0]
         outdoor = list(outdoor)
+        outdoor_at = lookup(outdoor)
         runs = [
             replace(
                 run,
-                outdoor_c=value_at(outdoor, run.start),
+                outdoor_c=outdoor_at(run.start),
                 measured=run.measured and run.start > start,
-                pieces=split_run(run, outdoor, self.humidity_at, now),
+                pieces=split_run(run, outdoor_at, self.humidity_at, now),
             )
             for run in detect_runs(power, now)
             if run.end is not None
         ]
         defrosts = [
-            replace(item, outdoor_c=value_at(outdoor, item.at), humidity=self.humidity_at(item.at))
+            replace(item, outdoor_c=outdoor_at(item.at), humidity=self.humidity_at(item.at))
             for item in detect_defrosts(power)
         ]
         self.runs = sorted([run for run in self.runs if run.start < start] + runs, key=lambda run: run.start)
@@ -342,15 +356,16 @@ class CycleTracker:
         if not self.power:
             return []
         window = self.power[0][0]
+        outdoor_at = lookup(self.outdoor)
         fresh_runs = [
             Run(
                 start=run.start,
                 end=run.end,
                 energy_wh=run.energy_wh,
-                outdoor_c=value_at(self.outdoor, run.start),
+                outdoor_c=outdoor_at(run.start),
                 # The first run in the window may have started before it.
                 measured=run.measured and run.start > window,
-                pieces=split_run(run, self.outdoor, self.humidity_at, now),
+                pieces=split_run(run, outdoor_at, self.humidity_at, now),
             )
             for run in detect_runs(self.power, now)
         ]
@@ -360,7 +375,7 @@ class CycleTracker:
                 at=item.at,
                 minutes=item.minutes,
                 peak_w=item.peak_w,
-                outdoor_c=value_at(self.outdoor, item.at),
+                outdoor_c=outdoor_at(item.at),
                 humidity=self.humidity_at(item.at),
             )
             for item in detect_defrosts(self.power)
