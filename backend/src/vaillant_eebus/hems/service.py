@@ -754,13 +754,14 @@ class HemsService:
             minimum=list(self._minimum),
         )
 
-    def plan_view(self) -> PlanView:
+    async def plan_view(self) -> PlanView:
         now = self._clock()
         plan = self._plan
+        history = await self._look_back(now)
         return PlanView(
             created_at=plan.created_at if plan else None,
             hours=list(plan.hours) if plan else [],
-            history=self._look_back(now),
+            history=history,
             labels=self._labels(),
             rooms={room.entity_id: room.name for room in self._settings.current.rooms},
         )
@@ -2166,14 +2167,15 @@ class HemsService:
             )
         return result
 
-    def _look_back(self, now: datetime) -> list[HourRecord]:
-        stats_runs = self.cycles.runs
-        defrosts = self.cycles.defrosts
+    async def _look_back(self, now: datetime) -> list[HourRecord]:
         records = []
         start = hour_start(now) - LOOK_BACK
-        samples = self.samples.series(
+        # In the database's thread: read in the event loop it waited there for the lock while samples were stored.
+        samples = await self.samples.series_async(
             ["outdoor", "power", *[f"zone_setpoint:{zone}" for zone in self._labels()]], start
         )
+        stats_runs = self.cycles.runs
+        defrosts = self.cycles.defrosts
         moment = start
         while moment < hour_start(now):
             end = moment + timedelta(hours=1)

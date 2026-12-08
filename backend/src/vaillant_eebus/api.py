@@ -939,13 +939,13 @@ def create_app(
 
     @app.get("/api/hems/plan")
     async def get_plan() -> PlanView:
-        return energy_management().plan_view()
+        return await energy_management().plan_view()
 
     @app.get("/api/hems/plan/export")
     async def download_plan() -> Response:
         filename = f"vaillant-eebus-plan-{datetime.now(zone):%Y%m%d-%H%M}.csv"
         return Response(
-            content=plan_csv(energy_management().plan_view(), zone),
+            content=plan_csv(await energy_management().plan_view(), zone),
             media_type="text/csv; charset=utf-8",
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )

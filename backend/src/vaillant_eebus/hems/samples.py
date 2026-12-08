@@ -26,6 +26,9 @@ STEP = timedelta(minutes=5)
 _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS samples (t INTEGER NOT NULL, series TEXT NOT NULL, value REAL NOT NULL)",
     "CREATE INDEX IF NOT EXISTS samples_series ON samples (series, t)",
+    # Deleting old samples every 5 min read the whole table without it (about 435 000 rows with nine rooms; 1.5.1).
+    # An existing database gets it when it is opened, in the database's thread.
+    "CREATE INDEX IF NOT EXISTS samples_t ON samples (t)",
 )
 
 

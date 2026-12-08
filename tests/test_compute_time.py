@@ -10,6 +10,7 @@ from __future__ import annotations
 import bisect
 import math
 import random
+import sqlite3
 import statistics
 import time as time_module
 from collections.abc import Sequence
@@ -21,6 +22,7 @@ import pytest
 from vaillant_eebus.hems import room_model
 from vaillant_eebus.hems.cycles import CycleTracker, lookup, value_at
 from vaillant_eebus.hems.room_model import MAX_STEP, OVERSHOOT_WITHIN, STARTUP_MAX, Series, learn, values_at
+from vaillant_eebus.hems.samples import DB_FILE, KEEP, SampleStore
 from vaillant_eebus.rooms import regulation
 from vaillant_eebus.rooms.regulation import CalmHour, calm_hours
 
@@ -283,3 +285,41 @@ def test_importing_ten_days_of_runs_after_a_start_is_quick(tmp_path: Path) -> No
     assert len(tracker.runs) > 200
     assert all(run.pieces for run in tracker.runs)
     assert took < 1.0
+
+
+# --- A3: the sample database -----------------------------------------------------------------------------------------
+
+
+def test_deleting_old_samples_uses_the_index_also_in_an_old_database(tmp_path: Path) -> None:
+    # A database of 1.5.0 has only the index on (series, t); opening it adds the one on t.
+    old = sqlite3.connect(tmp_path / DB_FILE)
+    old.execute("CREATE TABLE samples (t INTEGER NOT NULL, series TEXT NOT NULL, value REAL NOT NULL)")
+    old.execute("CREATE INDEX samples_series ON samples (series, t)")
+    old.executemany("INSERT INTO samples VALUES (?, ?, ?)", [(stamp, "outdoor", 1.0) for stamp in range(1000)])
+    old.commit()
+    old.close()
+    store = SampleStore(tmp_path)
+    try:
+        store.add(datetime.fromtimestamp(1000, UTC) + KEEP, {"outdoor": 2.0})
+        db = store._connection()
+        plan = db.execute("EXPLAIN QUERY PLAN DELETE FROM samples WHERE t < ?", (500,)).fetchall()
+        rows = db.execute("SELECT COUNT(*) FROM samples").fetchone()[0]
+    finally:
+        store.close()
+
+    assert any("samples_t" in str(step) for step in plan)
+    assert rows == 1
+
+
+def test_the_event_loop_reads_and_writes_samples_only_through_the_thread() -> None:
+    # A synchronous read in the event loop (plan page) waited there for the lock while samples were written.
+    source = Path(__file__).parents[1] / "backend" / "src" / "vaillant_eebus"
+    calls = [
+        f"{path.name}:{number}"
+        for path in source.rglob("*.py")
+        if path.name != "samples.py"
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if ".samples.series(" in line or ".samples.add(" in line
+    ]
+
+    assert calls == []

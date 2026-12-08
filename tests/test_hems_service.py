@@ -981,7 +981,7 @@ async def test_the_look_back_survives_a_restart(app: App, tmp_path: Path) -> Non
 
     again = HemsService(app.settings, app.device, app.home, app.log, tmp_path, clock=app.clock)
     try:
-        history = again.plan_view().history
+        history = (await again.plan_view()).history
     finally:
         again.samples.close()
 
