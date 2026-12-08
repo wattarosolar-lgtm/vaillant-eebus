@@ -280,6 +280,36 @@ async def test_the_weather_entity_steps_in_when_open_meteo_fails(app: App) -> No
     assert app.hems.plan is not None
 
 
+async def test_after_the_weather_entity_stepped_in_open_meteo_is_asked_again_after_10_minutes(app: App) -> None:
+    # 1.5.1 (B1, acceptance 1.3.0 C4): with Home Assistant's forecast standing in, the next try came after an hour,
+    # and the hint "antwortet gerade nicht" stood that long.
+    hours = app.fake.open_meteo
+    app.fake.open_meteo = None
+    app.fake.set("weather.home", "cloudy", attributes={"temperature_unit": "°C", "wind_speed_unit": "km/h"})
+    app.fake.forecasts["weather.home"] = [
+        {"datetime": (app.clock.now + timedelta(hours=hour)).isoformat(), "temperature": 3.0} for hour in range(60)
+    ]
+    configure(app.settings, weather_entity="weather.home")
+    await app.hems.plan_now()
+    assert len(app.fake.open_meteo_requests) == 1
+    app.fake.open_meteo = hours
+
+    app.clock.now += timedelta(minutes=9)
+    await app.hems.plan_now()
+    assert len(app.fake.open_meteo_requests) == 1
+    app.clock.now += timedelta(minutes=2)
+    await app.hems.plan_now()
+
+    status = app.hems.status()
+    assert len(app.fake.open_meteo_requests) == 2
+    assert status.forecast.source is WeatherSource.OPEN_METEO
+    assert not any("Open-Meteo" in problem for problem in status.problems)
+    # Open-Meteo answers again: hourly as before.
+    app.clock.now += timedelta(minutes=30)
+    await app.hems.plan_now()
+    assert len(app.fake.open_meteo_requests) == 2
+
+
 async def test_switched_off_there_is_no_plan_but_counting_goes_on(app: App) -> None:
     configure(app.settings, mode=PlannerMode.OFF)
 

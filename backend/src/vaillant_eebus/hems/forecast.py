@@ -252,6 +252,9 @@ class ForecastService:
             fetched = await self._fetch()
             if fetched is not None:
                 self._raw = fetched
+            # Home Assistant's weather standing in for Open-Meteo: try Open-Meteo again soon, not only in an hour
+            # (the hint "antwortet gerade nicht" stood for an hour; acceptance 1.3.0, C4).
+            if fetched is not None and fetched.source is hems.weather_source:
                 self._next_fetch = now + FETCH_EVERY
             else:
                 self._next_fetch = now + RETRY_AFTER
