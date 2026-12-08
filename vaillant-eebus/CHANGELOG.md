@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.5.1
+
+**Rechenzeit.** Das stündliche Lernen hielt die App auf einem Home Assistant Green minutenlang an: Oberfläche,
+Befehle und Lebenszeichen warteten so lange. Jetzt lernt die App um ein Vielfaches schneller und in einem eigenen
+Thread; die App läuft währenddessen weiter. Im Messlauf (ganze App auf einem PC, 9 Räume, 21 Tage Proben) hielt das
+erste Lernen die App 61,5 s an, jetzt hält das Planen sie höchstens 0,16 s an (die längste Pause, 0,5 s, fällt
+in den Start der App).
+
+- **Raummodelle** lernen in linearer Zeit: 21 Tage Proben eines Raums brauchen auf dem PC 0,05 s statt 9 s; ebenso
+  die ruhigen Stunden der Raumregelung.
+- **Takte und Abtauungen:** Die Außentemperatur je Lauf wird in einer einmal gebauten Zeitliste gesucht (Import von
+  10 Tagen 0,01 s statt 0,13 s).
+- **Proben** haben einen Index nach der Zeit (Aufräumen alle 5 Minuten); die Seite Plan liest ihren Rückblick
+  nebenher.
+- **Haus, Räume und Minimalleistung** lernen in einem eigenen Thread. Zwei Pläne laufen nie gleichzeitig.
+- **Open-Meteo** wird nach 10 Minuten erneut gefragt, solange die Wetter-Entität aus Home Assistant einspringt
+  (bisher erst nach einer Stunde; so lange stand der Hinweis „antwortet gerade nicht“).
+- **Neue Karte „Hausmodell und Prognose“** auf der Seite Plan: Wärmeverlust (gelernt oder Startwert aus der
+  Heizlast), Fremdwärme, Sonne, Verzögerung, Arbeitszahl bei 0 und 10 °C, Tage der Statistik, Bedarf je Tag laut
+  Plan und die Wetterprognose mit Quelle, Abrufzeit, Eichung und Treffsicherheit.
+- **Hinweis ohne Wärmesensor:** Ist kein Wärmesensor fürs Heizen gewählt, steht unter den fehlenden Daten, dass das
+  Hausmodell nicht lernt und mit dem Startwert aus der Heizlast rechnet.
+- **Zeit des Plans:** Ein Plan trägt die Zeit nach dem Lernen. Lief das Lernen über die volle Stunde, galt er in der
+  neuen Stunde sonst als veraltet (bis zu 15 Minuten ohne brauchbaren Plan).
+- Blockbetrieb und Vorspeichern vor Abtauungen kommen mit 1.7.0 (bisher hieß es 1.6.0).
+
 ## 1.5.0
 
 **Zonen steuern.** Das Energiemanagement sendet jetzt selbst an die Wärmepumpe (nur mit myVAILLANT) – Funktion für

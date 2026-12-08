@@ -118,7 +118,7 @@ HOLD_MAX = timedelta(minutes=10)
 # (short review 1.5.0).
 UNSEEN_FORGET = timedelta(minutes=30)
 
-# Which function's stage decides about a part of the shift. Defrost and store (block operation, 1.6.0) are not
+# Which function's stage decides about a part of the shift. Defrost and store (block operation, 1.7.0) are not
 # carried out yet.
 PART_FUNCTION = {
     Part.FLOW: Function.FLOW,

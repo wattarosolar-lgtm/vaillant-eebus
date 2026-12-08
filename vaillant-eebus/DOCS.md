@@ -306,7 +306,8 @@ kommt später neu auf dieser Grundlage.
   die Arbeitszahl Wärme und Strom nur über dieselben Stunden (ein Tag ab 20 solchen Stunden; Lücken in den
   Cloud-Werten drückten sie vorher zu tief), und über die gelernten Außentemperaturen hinaus geht die Gerade nur 2 K
   weiter und bleibt dann gleich. Eine Verzögerung des Hauses, die genau am Ende der Suche (8 h) liegt, gilt als nicht
-  gelernt.
+  gelernt. Ist kein Wärmesensor fürs Heizen gewählt, lernt das Hausmodell nicht; die Seite Plan weist seit 1.5.1
+  darauf hin.
 - **Räume:** Alle 5 Minuten speichert die App je Raum Temperatur, Feuchte, Ventilstellung und Thermostat-Soll
   (21 Tage). Daraus lernt sie, wie schnell der Raum ohne Heizung abkühlt, wie schnell er aufheizt, wie lange es nach
   einem Start der Wärmepumpe dauert, bis er nicht mehr fällt, und wie weit das Ventil für das Soll offen steht. Bis
@@ -319,6 +320,9 @@ kommt später neu auf dieser Grundlage.
   Wärmepumpe nicht weiter herunterregeln und überhöht, um ihre Mindestlaufzeit zu schaffen – an milden Tagen bei jedem
   Lauf zu sehen. Die Leistung in solchen Phasen (ohne Abtauung und Warmwasser) ist ihre kleinste; die App zeigt sie
   je Außentemperatur in der Karte Zonensteuerung.
+- **Rechenzeit (1.5.1):** Haus, Räume und Minimalleistung lernt die App stündlich in einem eigenen Thread, und um ein
+  Vielfaches schneller als bis 1.5.0. Auf einem Home Assistant Green hielt das Lernen die App vorher minutenlang an
+  (Oberfläche, Befehle, Lebenszeichen); jetzt laufen sie währenddessen weiter.
 - **Fenster (würde):** Erkennt die App ein offenes Fenster (Regeln unter „Raumregelung → Fenster offen“), meldet sie
   es im Protokoll (Kategorie „Räume“) mit dem Signal, an dem sie es erkannt hat. So lässt sich prüfen, ob die
   Erkennung zu echtem Lüften passt. Räume, die in der Raumregelung auf „Vorschau“ oder „Steuern“ stehen, meldet die
@@ -350,6 +354,11 @@ kommt später neu auf dieser Grundlage.
 - **Plan:** die nächsten 48 Stunden als Tabelle – „Nur Änderungen“ oder „Stündlich“ – mit Verschiebung, Soll und
   erwartetem Vorlauf je Zone, Soll je Raum, Grund und Prognose (Außentemperatur, Abtaurisiko, Wärme- und Strombedarf).
   **Rückblick 24 h** zeigt je Stunde, was geplant war und was gemessen wurde; **CSV herunterladen** speichert beides.
+  Die Karte **Hausmodell und Prognose** (seit 1.5.1) zeigt, was die App gelernt hat: Wärmeverlust (W/K, aus wie vielen
+  Heiztagen, wie gut die Gerade passt, Streuung je Tag) oder den Startwert aus der Heizlast, Fremdwärme, Sonne,
+  Verzögerung, Arbeitszahl bei 0 und 10 °C, wie viele Tage Statistik vorliegen, den Bedarf je Tag laut Plan (Wärme,
+  Strom, Außentemperatur) und die Wetterprognose mit Quelle, Abrufzeit, Eichung und Treffsicherheit der
+  Vortagesprognose.
 - **Räume:** je Raum Temperatur, Soll mit Komfortband, Thermostat-Soll, Ventil, Feuchte, Versorgung, Fenster, wie
   schnell der Raum gerade abkühlt und wie lange er ohne Heizung bis zur unteren Komfortgrenze bräuchte, dazu der
   Lernstand. Unter **Bearbeiten** tragen Sie ein: Raum-Soll und bis zu vier Zeitfenster (jeden Tag gleich),
@@ -364,7 +373,8 @@ kommt später neu auf dieser Grundlage.
 
 - **Wetterprognose:** Open-Meteo mit den Modellen des Deutschen Wetterdienstes (Breite und Länge, die Taste übernimmt
   den Standort aus Home Assistant) und eine Wetter-Entität als Rückfall. Die App fragt `api.open-meteo.com`
-  höchstens einmal pro Stunde mit auf etwa 1 km gerundetem Standort – ihre einzige Verbindung ins Internet. Die
+  einmal pro Stunde mit auf etwa 1 km gerundetem Standort – ihre einzige Verbindung ins Internet. Antwortet es nicht,
+  springt die Wetter-Entität ein, und die App fragt nach 10 Minuten wieder (bis 1.5.0 erst nach einer Stunde). Die
   Prognose wird am Außenfühler der Wärmepumpe geeicht; nach einigen Tagen zeigt die App, wie gut die Prognose für
   den nächsten Tag stimmte.
 - **Lernen:** die Wärmesensoren Heizen und Warmwasser, wenn vorhanden die Puffertemperatur, und aus dem statischen
@@ -447,7 +457,7 @@ Steuern):
   - Schaltet jemand eine Zone im Nachtfenster von Hand, ist die Nacht für diese Zone vorbei.
   - **Vorher umstellen:** Zeitprogramm der Zonen in myVAILLANT auf durchgehend Komfort (ohne Absenkfenster), Zonen auf
     **Auto** (in „Ein“ gibt es kein Quick-Veto), die Automation „Zonen auf Auto, wenn die App schweigt“ anlegen.
-- Abtaurisiko und Blockbetrieb (geplant für 1.6.0) stehen weiter nur im Plan.
+- Abtaurisiko und Blockbetrieb (geplant für 1.7.0) stehen weiter nur im Plan.
 
 **Änderungen von Hand haben Vorrang:** Ändert jemand Soll, Betriebsart oder Quick-Veto einer Zone – in myVAILLANT,
 am Regler oder in dieser App (auch „Verlängern“) –, lässt der Planer die Zone bis zur nächsten geplanten Änderung in
@@ -811,7 +821,8 @@ Der Dump enthält Modell- und Seriennummern Ihrer Geräte; die SKI des Gateways 
   oder dass die Wärmepumpe nicht verbunden ist. Ohne Wetterprognose gibt es keinen Plan.
 - **Haus „lernt noch“ oder keine Arbeitszahl:** Die App braucht mindestens zehn Heiztage mit Werten der gewählten
   Wärmesensoren, der Leistung und der Außentemperatur in der Langzeitstatistik von Home Assistant. Sensoren ohne
-  Zustandsklasse („state_class“) haben dort keine Statistik.
+  Zustandsklasse („state_class“) haben dort keine Statistik. Was gelernt ist, zeigt die Karte „Hausmodell und
+  Prognose“ auf der Seite Plan.
 - **„Die Live-Verbindung zur App ist unterbrochen …“:** Die Übersicht bekommt ihre Werte über eine dauerhaft offene
   Verbindung. Nach einem Neustart oder Update der App, einem Neustart von Home Assistant oder nach dem Ruhezustand
   des Rechners baut die Seite sie von selbst wieder auf (erst nach Sekunden, dann alle 15 s); eine Verbindung, über

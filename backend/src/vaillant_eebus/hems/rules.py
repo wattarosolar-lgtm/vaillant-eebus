@@ -87,7 +87,7 @@ class Part(StrEnum):
     AHEAD = "ahead"
     # Point 4: a warm day is not heated.
     WARM = "warm"
-    # Point 5: less load in defrost risk hours, store heat before them (1.6.0).
+    # Point 5: less load in defrost risk hours, store heat before them (1.7.0).
     DEFROST = "defrost"
     STORE = "store"
     # Point 7: the night setback (F3, after 1.4.2).
